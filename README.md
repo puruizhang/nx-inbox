@@ -2,7 +2,7 @@
 
 # Nx Inbox
 
-**面向 AI Agent 的自托管邮箱 MCP 中枢与人在回路邮件工作台**
+**面向 AI Agent 的自托管邮箱 MCP 中枢：AI 读信起草，人工确认发信**
 
 统一连接 **IMAP/SMTP**、**Microsoft 365 / Outlook.com** 与 **Gmail API**，让 AI 安全读信、检索、整理与起草，而真正的外发永远经过你的审核与确认。
 
@@ -42,7 +42,7 @@
 | --- | --- |
 | **统一多协议接入** | 一个实例同时接入 **IMAP/SMTP**、**Microsoft Graph（Microsoft 365 / 个人 Outlook.com）** 与 **Gmail API**，支持多邮箱连接切换。 |
 | **原生 MCP 服务** | 提供标准 Streamable HTTP `/mcp` 端点与 12 个受 Scope 约束的工具，内置适用于任意 MCP 客户端与 Agent 的一键提示词、通用 JSON 配置与连接参数。 |
-| **人在回路发送闸门** | 默认开启 `NX_INBOX_SEND_DRY_RUN=true` 干跑；真实发送前强制校验空正文、残留占位符、10 分钟重复发送、声称附件却漏传、收件人白名单、小时配额及幂等单次提交。 |
+| **人工确认发送闸门** | 默认开启 `NX_INBOX_SEND_DRY_RUN=true` 干跑；真实发送前强制校验空正文、残留占位符、10 分钟重复发送、声称附件却漏传、收件人白名单、小时配额及幂等单次提交。 |
 | **实时 Webhook 推送** | IMAP 采用 **IMAP IDLE 实时监听 + 60 秒兜底对账**，Graph/Gmail 采用 30 秒轻量轮询；SQLite 水位去重防历史刷爆与重启重推；公网 HTTPS + DNS 防 SSRF + HMAC-SHA256 签名。 |
 | **细粒度权限与跨人审批** | 支持 `member` / `approver` / `admin` 角色、邮箱级授权矩阵（`read`/`draft`/`organize`/`confirm`）、跨人待审批队列，以及按邮箱绑定的命名访问令牌。 |
 | **隐私优先与零正文审计** | 用户邮箱凭据与 Webhook 密钥使用 **AES-256-GCM** 加密存储；SQLite 审计日志与投递日志仅记录动作、身份、耗时与原因码，不落盘邮件正文、主题或明文密钥。 |
