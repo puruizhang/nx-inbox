@@ -1,0 +1,15 @@
+Nx Inbox
+Copyright (c) 2026 Puruizhang
+
+Licensed under the MIT License. See LICENSE for details.
+
+This project uses third-party open-source dependencies under their respective licenses:
+- better-sqlite3: MIT
+- imapflow: MIT
+- mailparser: MIT
+- nodemailer: MIT
+- Vue 3 & vue-router: MIT
+- Vite & @vitejs/plugin-vue: MIT
+- TypeScript: Apache-2.0
+- Node.js type definitions: MIT
+- tsx: MIT

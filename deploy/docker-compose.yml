@@ -1,0 +1,49 @@
+# Nx Inbox 私有化单机 Compose
+# - 密钥外置：.env + 只读挂载 config.yaml（均不进镜像、不进 Git）
+# - 健康检查：/health（用镜像内已有的 Node 发请求，不引入额外工具）
+# - 正式 API 从仓库根目录构建 TypeScript 服务；deploy/stub-api/ 只是参考实现，
+#   不是镜像构建目标
+# - 不托管客户生产密钥；默认绑定 127.0.0.1
+# - 没有独立的出站观察容器。同时设置 WEBHOOK_URL 与 WEBHOOK_SECRET 后，api 才推送不含正文的签名事件
+name: nx-inbox
+
+services:
+  api:
+    image: ${NX_INBOX_IMAGE:-nx-inbox:local}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: nx-inbox-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${NX_INBOX_PORT:-18000}:8000"
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      NX_INBOX_CONFIG: /etc/nx-inbox/config.yaml
+      NX_INBOX_AUDIT_PATH: /var/lib/nx-inbox/audit.sqlite
+    volumes:
+      # 客户自持配置；仓库只提供 config.example.yaml
+      - ${NX_INBOX_CONFIG:-./config.yaml}:/etc/nx-inbox/config.yaml:ro
+      - nx-inbox-state:/var/lib/nx-inbox
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://127.0.0.1:8000/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\"",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - nx-inbox
+
+volumes:
+  nx-inbox-state:
+    name: nx-inbox-state
+
+networks:
+  nx-inbox:
+    name: nx-inbox-net

@@ -1,0 +1,40 @@
+# deps & build
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+.npm/
+.turbo/
+
+# secrets / local config (never commit)
+.env
+.env.*
+!.env.example
+**/config.yaml
+**/config.*.yaml
+!**/config.example.yaml
+*.pem
+*.key
+secrets/
+deploy/.env
+deploy/config.yaml
+
+# runtime / local
+data/
+*.sqlite
+*.sqlite-*
+.DS_Store
+.vscode/
+.idea/
+*.log
+.codex/
+.code-review-graph/
+agent.md
+
+# optional local overrides
+docker-compose.override.yml
+
+# python stub leftovers
+__pycache__/
+*.py[cod]

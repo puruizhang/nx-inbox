@@ -1,0 +1,49 @@
+# 多邮箱账户与权限模型草案（无密钥）。复制为 config.yaml 后 chmod 600。
+# 密钥只放 .env / 密钥管理；此处仅连接元数据与 scope。
+version: 1
+listen:
+  host: 0.0.0.0
+  port: 8000
+health_path: /health
+mcp_path: /mcp
+
+# 令牌与 scope 的映射在运行时从环境注入；此处只声明逻辑角色
+roles:
+  reader:
+    scopes: [read, organize, draft]
+  sender:
+    scopes: [read, organize, draft, send]
+  admin:
+    scopes: [read, organize, draft, send, delete]
+
+accounts:
+  - id: primary
+    display_name: Primary IMAP
+    provider: imap  # imap | gmail | microsoft
+    # 凭证引用 env 名，不写明文
+    imap:
+      host_env: NX_INBOX_IMAP_HOST  # 也兼容 IMAP_HOST
+      port_env: NX_INBOX_IMAP_PORT  # 也兼容 IMAP_PORT
+      user_env: NX_INBOX_IMAP_USER  # 也兼容 IMAP_USER
+      pass_env: NX_INBOX_IMAP_PASS  # 也兼容 IMAP_PASS
+    smtp:
+      host_env: SMTP_HOST
+      port_env: SMTP_PORT
+      user_env: SMTP_USER
+      pass_env: SMTP_PASS
+      from_env: SMTP_FROM
+
+send_guard:
+  dry_run_env: NX_INBOX_SEND_DRY_RUN
+  hourly_limit_env: NX_INBOX_SEND_HOURLY_LIMIT
+  # 发信必须草稿 + 人工/高权限令牌确认
+  require_draft_confirm: true
+
+audit:
+  # 审计落本地 volume；不记邮件正文
+  path: /var/lib/nx-inbox/audit.sqlite
+
+# 开放注册只由环境变量控制，默认关闭：
+# NX_INBOX_OPEN_REGISTRATION=false
+# NX_INBOX_REQUIRE_EMAIL_VERIFICATION=true
+# NX_INBOX_SIGNUP_MODE=disabled  # 测试环境验收时才设为 test

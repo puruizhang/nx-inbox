@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+config.yaml
+config.*.yaml
+!config.example.yaml
+*.pem
+*.key
+secrets/
+data/

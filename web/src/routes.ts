@@ -1,0 +1,27 @@
+import type { RouteRecordRaw } from "vue-router";
+
+export const routes: RouteRecordRaw[] = [
+  { path: "/", component: () => import("./pages/Inbox.vue") },
+  { path: "/login", component: () => import("./pages/Login.vue") },
+  { path: "/signup", component: () => import("./pages/Signup.vue") },
+  { path: "/forgot", component: () => import("./pages/Forgot.vue") },
+  { path: "/verify", component: () => import("./pages/Verify.vue") },
+  { path: "/onboarding/connect", component: () => import("./pages/Connect.vue") },
+  { path: "/settings/mailboxes", component: () => import("./pages/Mailboxes.vue") },
+  { path: "/settings/send", component: () => import("./pages/SendPolicy.vue") },
+  { path: "/settings/tokens", component: () => import("./pages/Tokens.vue") },
+  { path: "/settings/members", component: () => import("./pages/Members.vue") },
+  { path: "/settings/webhooks", component: () => import("./pages/Webhooks.vue") },
+  { path: "/mail", component: () => import("./pages/Inbox.vue") },
+  { path: "/mail/search", component: () => import("./pages/Search.vue") },
+  { path: "/mail/approvals", component: () => import("./pages/Approvals.vue") },
+  { path: "/mail/approvals/:draftId", component: () => import("./pages/DraftGate.vue") },
+  { path: "/mail/:id", component: () => import("./pages/Read.vue") },
+  { path: "/mail/compose", component: () => import("./pages/Compose.vue") },
+  { path: "/mail/drafts", component: () => import("./pages/Drafts.vue") },
+  { path: "/mail/drafts/:draftId", component: () => import("./pages/DraftGate.vue") },
+  { path: "/admin", component: () => import("./pages/Admin.vue") },
+  { path: "/help/guide", component: () => import("./pages/HelpGuide.vue") },
+  { path: "/help/ai", component: () => import("./pages/AiGuide.vue") },
+  { path: "/:pathMatch(.*)*", redirect: "/mail" },
+];
