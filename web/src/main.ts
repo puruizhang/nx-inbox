@@ -6,6 +6,7 @@ import { api } from "./api";
 import { routes } from "./routes";
 import { setCurrentUserRole } from "./session";
 import { initMotionEffects, routeLoading } from "./motion";
+import { initFormValidation } from "./form-validation";
 import { clearAuthState, getFreshAuthState, rememberAuthState } from "./mail-preview";
 
 const ADMIN_ROUTES = ["/settings/send", "/settings/members", "/admin"];
@@ -66,5 +67,6 @@ router.onError((error, to) => {
   }
 });
 initMotionEffects();
+initFormValidation();
 const app = createApp(App).use(router);
 void router.isReady().then(() => app.mount("#app"));

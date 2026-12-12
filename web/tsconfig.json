@@ -1,1 +1,1 @@
-{"compilerOptions":{"target":"ES2020","useDefineForClassFields":true,"module":"ESNext","moduleResolution":"Bundler","strict":true,"jsx":"preserve","skipLibCheck":true,"allowImportingTsExtensions":true,"noEmit":true},"include":["src/**/*.ts","src/**/*.vue"]}
+{"compilerOptions":{"target":"ES2023","lib":["ES2023","DOM","DOM.Iterable"],"useDefineForClassFields":true,"module":"ESNext","moduleResolution":"Bundler","strict":true,"jsx":"preserve","skipLibCheck":true,"allowImportingTsExtensions":true,"noEmit":true},"include":["src/**/*.ts","src/**/*.vue"]}

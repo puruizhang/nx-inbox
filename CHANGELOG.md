@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1
+
+- 前端 UI 依据 Modern Web Guidance 重新设计：建立 `light-dark()` 语义化亮/暗双色系统、防 FOUC `<meta name="color-scheme">` 初始化与两态主题切换；暗色模式下外部 HTML 邮件正文保留独立亮色纸面。
+- 顶栏邮箱切换菜单升级为原生 Top-Layer `popover="auto"` 与 CSS Anchor Positioning；主工作区引入容器查询、`scrollbar-gutter: stable`、`overscroll-behavior: contain`、原生滚动条定制与高对比度/减弱动效适配。
+- 全站表单拦截原生悬浮校验气泡，改为输入框正下方行内错误提示与无障碍状态同步（`aria-invalid` / `aria-describedby` / live region），并补齐登录、注册、找回密码、验证与连接页的 `autocomplete` 与密码显隐切换。
+- 登录与认证页升级为科技感动感中枢界面：新增磨砂玻璃表单卡、顶部聚焦流光、按钮扫光、右侧指针交互坐标网格显影、双轨脉冲核心以及多协议邮箱 → MCP 中枢 → 人工闸门动态 SVG 信号拓扑图。
+
 ## 0.9.0
 
 v0 交付（只写已交付的行为）：

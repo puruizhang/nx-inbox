@@ -5,7 +5,9 @@ import { useRoute, useRouter } from "vue-router";
 import AppIcon from "./components/AppIcon.vue";
 import { isAdmin, setCurrentUserRole } from "./session";
 import { routeLoading } from "./motion";
+import { useColorScheme } from "./theme";
 const route = useRoute(); const router = useRouter();
+const { toggleColorScheme } = useColorScheme();
 const authRoutes = ["/login", "/signup", "/forgot", "/verify"];
 const healthy = ref<boolean | null>(null);
 const mailboxes = ref<Mailbox[]>([]);
@@ -15,6 +17,7 @@ const selectedMailbox = ref(localStorage.getItem("nx-inbox-mailbox") ?? "");
 const selectedConnection = ref(localStorage.getItem("nx-inbox-connection") ?? "");
 const authError = ref(false);
 const mailboxMenuOpen = ref(false);
+const mailboxMenuRef = ref<HTMLElement | null>(null);
 const FOLDER_ORDER = ["inbox", "sent", "drafts", "archive", "junk", "other"];
 function connectionKey(box: Mailbox): string {
   return box.connectionId || box.id;
@@ -55,8 +58,7 @@ const visibleFolders = computed(() => {
   if (!id) return [];
   return mailboxes.value
     .filter((box) => connectionKey(box) === id)
-    .slice()
-    .sort((a, b) => {
+    .toSorted((a, b) => {
       const left = FOLDER_ORDER.indexOf(a.folderRole ?? "other");
       const right = FOLDER_ORDER.indexOf(b.folderRole ?? "other");
       return (left < 0 ? 99 : left) - (right < 0 ? 99 : right) || a.displayName.localeCompare(b.displayName, "zh-CN");
@@ -181,6 +183,14 @@ function applyFolder(box: Mailbox, notify = true) {
     );
   }
 }
+function closeMailboxMenu() {
+  mailboxMenuOpen.value = false;
+  mailboxMenuRef.value?.hidePopover?.();
+}
+function onMailboxMenuToggle(event: Event) {
+  const state = (event as ToggleEvent).newState;
+  mailboxMenuOpen.value = state === "open";
+}
 function chooseConnection(id: string) {
   selectedConnection.value = id;
   localStorage.setItem("nx-inbox-connection", id);
@@ -191,7 +201,7 @@ function chooseConnection(id: string) {
       void router.replace({ path: "/mail", query: { mailboxId: inbox.id } });
     }
   }
-  mailboxMenuOpen.value = false;
+  closeMailboxMenu();
 }
 function chooseFolder(id: string) {
   const box = visibleFolders.value.find((item) => item.id === id);
@@ -242,23 +252,27 @@ function showAuthError() {
   <router-view v-if="authRoutes.includes(route.path)" />
   <template v-else>
   <div class="app-shell">
+    <a class="skip-link" href="#main-content">跳至主内容</a>
     <header class="topbar">
       <span class="route-progress" :class="{ active: routeLoading }" aria-hidden="true"></span>
       <router-link to="/mail" class="wordmark"><span>Nx</span><b>Nx Inbox</b></router-link><small>邮箱 MCP 中枢</small>
       <div class="topbar-spacer"></div>
       <div class="mailbox-switcher">
-        <button class="mailbox-button" type="button" aria-haspopup="menu" :aria-expanded="mailboxMenuOpen" @click="mailboxMenuOpen=!mailboxMenuOpen"><AppIcon name="server" :size="16" /><i :class="currentConnection && currentConnection.enabled !== false ? 'health-dot' : 'health-dot off'"></i><span>{{ currentConnection ? `${currentConnection.address} · ${protocolLabel(currentConnection.provider)} · ${statusLabel(currentConnection.status, currentConnection.enabled)}` : "尚未连接邮箱" }}</span><b>⌄</b></button>
-        <Transition name="menu">
-          <div v-if="mailboxMenuOpen" class="mailbox-menu" role="menu">
-            <button v-for="conn in connections" :key="conn.id" :class="{ active: conn.id === currentConnection?.id }" @click="chooseConnection(conn.id)"><AppIcon name="server" :size="16" /><span><b>{{ conn.address }}</b><small>{{ protocolLabel(conn.provider) }} · {{ statusLabel(conn.status, conn.enabled) }}</small></span><i :class="conn.enabled === false ? 'health-dot off' : 'health-dot'"></i><AppIcon v-if="conn.id === currentConnection?.id" name="check" :size="14" /></button>
-            <hr v-if="connections.length" /><router-link to="/onboarding/connect" @click="mailboxMenuOpen=false"><AppIcon name="plus" :size="16" />连接新邮箱</router-link><router-link to="/settings/mailboxes" @click="mailboxMenuOpen=false"><AppIcon name="settings" :size="16" />管理连接</router-link>
-          </div>
-        </Transition>
+        <button class="mailbox-button" type="button" popovertarget="mailbox-menu" aria-haspopup="menu" aria-controls="mailbox-menu" :aria-expanded="mailboxMenuOpen"><AppIcon name="server" :size="16" /><i :class="currentConnection && currentConnection.enabled !== false ? 'health-dot' : 'health-dot off'" aria-hidden="true"></i><span>{{ currentConnection ? `${currentConnection.address} · ${protocolLabel(currentConnection.provider)} · ${statusLabel(currentConnection.status, currentConnection.enabled)}` : "尚未连接邮箱" }}</span><b aria-hidden="true">⌄</b></button>
+        <div id="mailbox-menu" ref="mailboxMenuRef" popover="auto" class="mailbox-menu" role="menu" @toggle="onMailboxMenuToggle">
+          <button v-for="conn in connections" :key="conn.id" type="button" role="menuitem" :class="{ active: conn.id === currentConnection?.id }" @click="chooseConnection(conn.id)"><AppIcon name="server" :size="16" /><span><b>{{ conn.address }}</b><small>{{ protocolLabel(conn.provider) }} · {{ statusLabel(conn.status, conn.enabled) }}</small></span><i :class="conn.enabled === false ? 'health-dot off' : 'health-dot'" aria-hidden="true"></i><AppIcon v-if="conn.id === currentConnection?.id" name="check" :size="14" /></button>
+          <hr v-if="connections.length" /><router-link to="/onboarding/connect" role="menuitem" @click="closeMailboxMenu"><AppIcon name="plus" :size="16" />连接新邮箱</router-link><router-link to="/settings/mailboxes" role="menuitem" @click="closeMailboxMenu"><AppIcon name="settings" :size="16" />管理连接</router-link>
+        </div>
       </div>
-      <span v-if="authError" class="auth-warning">会话已过期</span><router-link to="/settings/mailboxes" class="top-action"><AppIcon name="settings" :size="16" />设置</router-link><button class="top-action" @click="logout"><AppIcon name="logout" :size="16" />退出</button>
+      <span v-if="authError" class="auth-warning" role="status" aria-live="polite">会话已过期</span>
+      <button class="top-action theme-toggle" type="button" @click="toggleColorScheme">
+        <span class="theme-option-dark"><AppIcon name="moon" :size="16" /><span class="visually-hidden">切换到暗色主题</span></span>
+        <span class="theme-option-light"><AppIcon name="sun" :size="16" /><span class="visually-hidden">切换到亮色主题</span></span>
+      </button>
+      <router-link to="/settings/mailboxes" class="top-action"><AppIcon name="settings" :size="16" />设置</router-link><button class="top-action" type="button" @click="logout"><AppIcon name="logout" :size="16" />退出</button>
     </header>
     <div class="shell-body">
-      <nav class="sidebar">
+      <nav class="sidebar" aria-label="主导航">
         <div class="nav-group">
           <h2>邮件</h2>
           <router-link to="/mail" active-class="" exact-active-class="" :class="{ 'router-link-active': isInboxNavActive }" @click="openInbox"><span class="nav-icon tone-teal"><AppIcon name="inbox" :size="15" /></span>收件箱</router-link>
@@ -290,7 +304,7 @@ function showAuthError() {
           <p v-if="!visibleFolders.length">{{ connections.length ? "此连接没有文件夹" : "连接后显示" }}</p>
         </div>
       </nav>
-      <main class="main-canvas"><div v-if="route.path.startsWith('/mail') && mailboxesLoaded && !authError && !mailboxes.length" class="connect-reminder"><AppIcon name="warning" /><span><b>还没连接邮箱</b>连上之后，收件和搜索就能用了。</span><router-link class="primary button-link" to="/onboarding/connect">连接邮箱</router-link></div><router-view v-slot="{ Component }"><Transition name="route" mode="out-in"><div v-if="Component" :key="route.fullPath" class="route-view"><component :is="Component" /></div></Transition></router-view></main>
+      <main id="main-content" class="main-canvas" tabindex="-1"><div v-if="route.path.startsWith('/mail') && mailboxesLoaded && !authError && !mailboxes.length" class="connect-reminder"><AppIcon name="warning" /><span><b>还没连接邮箱</b>连上之后，收件和搜索就能用了。</span><router-link class="primary button-link" to="/onboarding/connect">连接邮箱</router-link></div><router-view v-slot="{ Component }"><Transition name="route" mode="out-in"><div v-if="Component" :key="route.fullPath" class="route-view"><component :is="Component" /></div></Transition></router-view></main>
     </div>
     <footer class="statusbar">
       <i :class="healthy ? 'ok' : 'bad'"></i> GET /health

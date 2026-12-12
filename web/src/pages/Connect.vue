@@ -137,9 +137,9 @@ onMounted(() => {
         <label>IMAP 主机<input v-model="host" placeholder="imap.example.invalid" required /></label>
         <label>端口<input v-model.number="port" type="number" required /></label>
       </div>
-      <label>邮箱地址<input v-model="address" type="email" required /></label>
-      <label>用户名<input v-model="username" required /></label>
-      <label>密码<input v-model="password" type="password" required /></label>
+      <label>邮箱地址<input v-model="address" type="email" required autocomplete="email" inputmode="email" /></label>
+      <label>用户名<input v-model="username" required autocomplete="username" /></label>
+      <label>密码<input v-model="password" type="password" required autocomplete="current-password" /></label>
       <div class="form-grid">
         <label>SMTP 主机（可选，填写后确认页可真实发送）<input v-model="smtpHost" placeholder="smtp.example.invalid" /></label>
         <label>SMTP 端口（可选，默认 465）<input v-model="smtpPort" type="number" min="1" max="65535" /></label>

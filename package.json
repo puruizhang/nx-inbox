@@ -1,6 +1,6 @@
 {
   "name": "nx-inbox",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "private": true,
   "license": "MIT",
   "description": "Self-hosted mailbox MCP hub & human-in-the-loop mail workbench for AI agents",
