@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Database } from "better-sqlite3";
+import { hardenDbFilePermissions } from "./security.js";
 
 export type AuditWrite = {
   at: string;
@@ -74,7 +75,9 @@ export class AuditLog {
   static async open(path: string): Promise<AuditLog> {
     const imported = await import("better-sqlite3");
     mkdirSync(dirname(path), { recursive: true });
-    return new AuditLog(new imported.default(path));
+    const log = new AuditLog(new imported.default(path));
+    hardenDbFilePermissions(path);
+    return log;
   }
 
   write(record: AuditWrite): void {

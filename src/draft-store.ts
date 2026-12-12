@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Database } from "better-sqlite3";
+import { hardenDbFilePermissions } from "./security.js";
 import addressparser from "nodemailer/lib/addressparser/index.js";
 import {
   ATTACHMENT_BYTE_LIMIT,
@@ -324,7 +325,9 @@ export class DraftStore {
     try {
       const imported = await import("better-sqlite3");
       mkdirSync(dirname(path), { recursive: true });
-      return new DraftStore(new imported.default(path), key);
+      const instance = new DraftStore(new imported.default(path), key);
+      hardenDbFilePermissions(path);
+      return instance;
     } catch (error) {
       if (error instanceof DraftStoreUnavailableError) throw error;
       throw new DraftStoreUnavailableError();

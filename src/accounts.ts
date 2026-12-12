@@ -22,6 +22,18 @@ import type { WatchableConnection } from "./mail-watcher.js";
 import type { WebhookTarget } from "./webhook-store.js";
 import { deliverSystemMail, readSystemSmtpConfig } from "./system-mail.js";
 import {
+  DEFAULT_MAX_JSON_BYTES,
+  MailHostError,
+  PayloadTooLargeError,
+  assertSafeMailHost,
+  authRateLimiter,
+  clientIp,
+  codeAttemptTracker,
+  hardenDbFilePermissions,
+  isCrossSiteMutation,
+  readJsonBody,
+} from "./security.js";
+import {
   isMailboxLevel,
   isMemberRole,
   isTokenProfile,
@@ -87,6 +99,7 @@ export async function initializeAccounts(): Promise<void> {
   migrateMailboxColumns();
   migrateOauthColumns();
   migrateAccessPolicy();
+  hardenDbFilePermissions(currentDbPath);
 }
 
 function migrateMailboxColumns(): void {
@@ -238,11 +251,7 @@ function json(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
-  let value = "";
-  for await (const chunk of req) value += chunk;
-  const parsed = JSON.parse(value);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid request");
-  return parsed as Record<string, unknown>;
+  return readJsonBody(req, DEFAULT_MAX_JSON_BYTES);
 }
 async function passwordHash(password: string): Promise<string> {
   const salt = randomBytes(16);
@@ -499,6 +508,15 @@ export async function connectImapMailbox(
   if (!host || !username || !password || !address || readCredentialsKey().length !== 32) {
     return { ok: false, status: 400, error: "invalid_request", message: "请填写连接信息并配置服务端凭据加密密钥" };
   }
+  try {
+    await assertSafeMailHost(host);
+    if (smtpHost) await assertSafeMailHost(smtpHost);
+  } catch (error) {
+    if (error instanceof MailHostError) {
+      return { ok: false, status: 400, error: error.code, message: error.message };
+    }
+    return { ok: false, status: 400, error: "invalid_host", message: "邮件服务器主机名无效" };
+  }
   const duplicate = db.prepare("SELECT id FROM user_mailboxes WHERE user_id=? AND address=?").get(userId, address);
   if (duplicate) {
     return { ok: false, status: 409, error: "mailbox_exists", message: "该邮箱地址已连接，请先吊销旧连接再重新连接" };
@@ -641,6 +659,15 @@ export async function updateImapMailbox(
     nextSmtpUsername = nextSmtpHost ? input.smtp_username.trim() : null;
   } else {
     return { ok: false, status: 400, error: "invalid_request", message: "SMTP 用户名格式无效" };
+  }
+  try {
+    await assertSafeMailHost(nextHost);
+    if (nextSmtpHost) await assertSafeMailHost(nextSmtpHost);
+  } catch (error) {
+    if (error instanceof MailHostError) {
+      return { ok: false, status: 400, error: error.code, message: error.message };
+    }
+    return { ok: false, status: 400, error: "invalid_host", message: "邮件服务器主机名无效" };
   }
   let status: "connected" | "error" = "connected";
   let lastError: string | null = null;
@@ -1550,6 +1577,14 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
   )
     return false;
   try {
+    if (isCrossSiteMutation(req)) {
+      return json(res, 403, { error: "csrf_blocked", message: "拒绝跨站修改请求" }), true;
+    }
+    const ip = clientIp(req);
+    const rateLimited = (retryAfterSec: number) => {
+      res.setHeader("retry-after", String(retryAfterSec));
+      return json(res, 429, { error: "rate_limited", message: "请求过于频繁，请稍后再试" }), true;
+    };
     const signupOpen = isSignupOpen();
     const testMode = isTestSignupMode();
     const requireVerification = isEmailVerificationRequired();
@@ -1560,6 +1595,8 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
     }
     if (path === "/api/auth/signup" && req.method === "POST") {
       if (!signupOpen || !db) return json(res, 404, { error: "not_found" }), true;
+      const limit = authRateLimiter.check(`signup:ip:${ip}`, 20, 60 * 60 * 1000);
+      if (!limit.allowed) return rateLimited(limit.retryAfterSec);
       const input = await body(req);
       const email = String(input.email ?? "").trim().toLowerCase();
       const password = String(input.password ?? "");
@@ -1594,8 +1631,12 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
       return json(res, 201, { ok: true, requiresVerification: true }), true;
     }
     if (path === "/api/auth/login" && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`login:ip:${ip}`, 30, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
       const input = await body(req);
       const email = String(input.email ?? "").trim().toLowerCase();
+      const emailLimit = authRateLimiter.check(`login:email:${email}`, 12, 15 * 60 * 1000);
+      if (!emailLimit.allowed) return rateLimited(emailLimit.retryAfterSec);
       const row = db?.prepare("SELECT id,email,password_hash,verified FROM users WHERE email=?").get(email) as { id: string; email: string; password_hash: string; verified: number } | undefined;
       if (!row || !(await verifyPassword(String(input.password ?? ""), row.password_hash))) return json(res, 401, { error: "账号或密码不正确" }), true;
       if (!row.verified) return json(res, 401, { error: "账号或密码不正确" }), true;
@@ -1603,37 +1644,64 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
       return json(res, 200, { ok: true }), true;
     }
     if (path === "/api/auth/verify" && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`verify:ip:${ip}`, 20, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
       const input = await body(req);
       const email = String(input.email ?? "").trim().toLowerCase();
       const code = String(input.code ?? "");
       const row = db?.prepare("SELECT id FROM users WHERE email=?").get(email) as { id: string } | undefined;
       const valid = row && db!.prepare("SELECT token_hash FROM one_time_tokens WHERE user_id=? AND purpose='verify' AND expires_at>? ORDER BY expires_at DESC LIMIT 1").get(row.id, Date.now()) as { token_hash: string } | undefined;
-      if (!row || !valid || valid.token_hash !== hash(code)) return json(res, 400, { error: "验证码无效或已过期" }), true;
+      if (!row || !valid || valid.token_hash !== hash(code)) {
+        if (row && valid && codeAttemptTracker.recordFailure(`verify:${row.id}`, 5)) {
+          db!.prepare("DELETE FROM one_time_tokens WHERE user_id=? AND purpose='verify'").run(row.id);
+        }
+        return json(res, 400, { error: "验证码无效或已过期" }), true;
+      }
+      codeAttemptTracker.clearKey(`verify:${row.id}`);
       db!.prepare("UPDATE users SET verified=1 WHERE id=?").run(row.id);
       db!.prepare("DELETE FROM one_time_tokens WHERE user_id=? AND purpose='verify'").run(row.id);
       setSession(res, row.id);
       return json(res, 200, { ok: true }), true;
     }
     if (path === "/api/auth/forgot" && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`forgot:ip:${ip}`, 10, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
       const input = await body(req);
       const email = String(input.email ?? "").trim().toLowerCase();
+      const emailLimit = authRateLimiter.check(`forgot:email:${email}`, 5, 15 * 60 * 1000);
+      if (!emailLimit.allowed) return rateLimited(emailLimit.retryAfterSec);
       const row = db?.prepare("SELECT id FROM users WHERE email=?").get(email) as { id: string } | undefined;
       const code = row ? issueToken(row.id, "reset") : String(randomBytes(4).readUInt32BE() % 1000000).padStart(6, "0");
+      if (row) codeAttemptTracker.clearKey(`reset:${row.id}`);
       if (row && !testMode) {
         await deliverSystemMail(email, "Nx Inbox 密码重置", `你的 Nx Inbox 密码重置验证码是 ${code}，30 分钟内有效。如非本人操作请忽略本邮件。`).catch(() => undefined);
       }
       return json(res, 200, { ok: true, message: "如该邮箱已注册，将收到重置指引", ...(testMode ? { testCode: code } : {}) }), true;
     }
     if (path === "/api/auth/reset" && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`reset:ip:${ip}`, 20, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
       const input = await body(req);
       const email = String(input.email ?? "").trim().toLowerCase();
       const row = db?.prepare("SELECT id FROM users WHERE email=?").get(email) as { id: string } | undefined;
       const code = String(input.code ?? "");
       const valid = row && db!.prepare("SELECT token_hash FROM one_time_tokens WHERE user_id=? AND purpose='reset' AND expires_at>? ORDER BY expires_at DESC LIMIT 1").get(row.id, Date.now()) as { token_hash: string } | undefined;
-      if (!row || !valid || valid.token_hash !== hash(code) || String(input.password ?? "").length < 8) return json(res, 400, { error: "重置请求无效或已过期" }), true;
-      db!.prepare("UPDATE users SET password_hash=? WHERE id=?").run(await passwordHash(String(input.password)), row.id);
-      db!.prepare("DELETE FROM sessions WHERE user_id=?").run(row.id);
-      db!.prepare("DELETE FROM one_time_tokens WHERE user_id=?").run(row.id);
+      if (!row || !valid || valid.token_hash !== hash(code) || String(input.password ?? "").length < 8) {
+        if (row && valid && valid.token_hash !== hash(code) && codeAttemptTracker.recordFailure(`reset:${row.id}`, 5)) {
+          db!.prepare("DELETE FROM one_time_tokens WHERE user_id=? AND purpose='reset'").run(row.id);
+        }
+        return json(res, 400, { error: "重置请求无效或已过期" }), true;
+      }
+      codeAttemptTracker.clearKey(`reset:${row.id}`);
+      const nextDigest = await passwordHash(String(input.password));
+      const revokedAt = new Date().toISOString();
+      db!.transaction(() => {
+        db!.prepare("UPDATE users SET password_hash=? WHERE id=?").run(nextDigest, row.id);
+        db!.prepare("DELETE FROM sessions WHERE user_id=?").run(row.id);
+        db!.prepare("DELETE FROM one_time_tokens WHERE user_id=?").run(row.id);
+        db!.prepare("DELETE FROM user_api_tokens WHERE user_id=?").run(row.id);
+        db!.prepare("UPDATE access_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL").run(revokedAt, row.id);
+      }).immediate();
       return json(res, 200, { ok: true }), true;
     }
     if (path === "/api/auth/logout" && req.method === "POST") {
@@ -1784,7 +1852,10 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
       return json(res, 200, { ok: true }), true;
     }
     return json(res, 404, { error: "not_found" }), true;
-  } catch {
+  } catch (error) {
+    if (error instanceof PayloadTooLargeError) {
+      return json(res, 413, { error: error.code, message: error.message }), true;
+    }
     return json(res, 400, { error: "请求无法处理" }), true;
   }
 }

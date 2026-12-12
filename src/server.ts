@@ -12,6 +12,14 @@ import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { sanitizeHtml, type SanitizedHtml } from "./html-mail.js";
 import {
+  DEFAULT_MAX_JSON_BYTES,
+  DRAFT_MAX_JSON_BYTES,
+  PayloadTooLargeError,
+  applySecurityHeaders,
+  isCrossSiteMutation,
+  readJsonBody,
+} from "./security.js";
+import {
   attachmentClaimCode,
   contentRuleCode,
   DUPLICATE_WINDOW_MS,
@@ -1660,13 +1668,12 @@ async function callTool(
 }
 
 async function body(req: IncomingMessage): Promise<JsonBody> {
-  let text = "";
-  for await (const chunk of req) text += chunk;
-  const parsed: unknown = JSON.parse(text);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("request body must be an object");
-  }
-  return parsed as JsonBody;
+  const pathname = (req.url ?? "").split("?")[0];
+  const maxBytes =
+    pathname === "/api/mail/drafts" || pathname === "/mcp"
+      ? DRAFT_MAX_JSON_BYTES
+      : DEFAULT_MAX_JSON_BYTES;
+  return (await readJsonBody(req, maxBytes)) as JsonBody;
 }
 
 function restErrorResponse(error: unknown): {
@@ -1719,6 +1726,10 @@ function restErrorResponse(error: unknown): {
 }
 
 function respondToRestError(res: ServerResponse, error: unknown): void {
+  if (error instanceof PayloadTooLargeError) {
+    json(res, 413, { ok: false, error: error.code, message: error.message });
+    return;
+  }
   if (error instanceof URIError || error instanceof SyntaxError) {
     json(res, 400, { ok: false, error: "invalid_request" });
     return;
@@ -1781,6 +1792,10 @@ async function restInner(
     !requestPath.startsWith("/api/account/webhooks/")
   )
     return false;
+  if (isCrossSiteMutation(req)) {
+    json(res, 403, { ok: false, error: "csrf_blocked", message: "拒绝跨站修改请求" });
+    return true;
+  }
   const sessionIdentity = accountIdentity(req);
   const identity =
     sessionIdentity ??
@@ -2817,6 +2832,11 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
 }
 
 function handleRequestError(error: unknown, res: ServerResponse): void {
+  if (error instanceof PayloadTooLargeError) {
+    if (!res.headersSent) json(res, 413, { ok: false, error: error.code, message: error.message });
+    else res.destroy();
+    return;
+  }
   if (error instanceof URIError || error instanceof SyntaxError ||
     (error instanceof TypeError && "code" in error && error.code === "ERR_INVALID_URL")) {
     if (!res.headersSent) json(res, 400, { ok: false, error: "invalid_request" });
@@ -2834,6 +2854,7 @@ async function handleRequest(
   ctx: AppContext,
 ): Promise<void> {
   try {
+    applySecurityHeaders(res);
     if (req.url) {
       const requestUrl = new URL(req.url, "http://localhost");
       if (
@@ -2846,7 +2867,7 @@ async function handleRequest(
       }
     }
     if (req.method === "GET" && req.url === "/health")
-      return void json(res, 200, { ok: true, service: "nx-inbox", version: "0.9.0" });
+      return void json(res, 200, { ok: true, service: "nx-inbox", version: "0.9.1" });
     if (await accountRoutes(req, res, ctx.providers)) return;
     if (await rest(req, res, ctx)) return;
     if (serveWeb(req, res)) return;

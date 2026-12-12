@@ -119,7 +119,7 @@ export function unsanitizedHtml(raw: string): UnsanitizedHtml {
 export function sanitizeHtml(input: string): SanitizedHtml {
   let html = input;
   const dangerousElements =
-    /<\s*(script|style|iframe|object|embed|form|meta|link|base|svg|math)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi;
+    /<\s*(script|style|iframe|object|embed|form|meta|link|base|svg|math|noscript|template|textarea|title|xmp|applet|marquee)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi;
   for (let iteration = 0; iteration < 8; iteration++) {
     const previous = html;
     html = html

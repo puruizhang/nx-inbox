@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Database } from "better-sqlite3";
+import { hardenDbFilePermissions } from "./security.js";
 import type {
   AttachmentInfo,
   Mailbox,
@@ -230,6 +231,7 @@ export class MailCache {
     };
     ensureColumn("cached_mailboxes", "cred_version", "ALTER TABLE cached_mailboxes ADD COLUMN cred_version TEXT NOT NULL DEFAULT ''");
     ensureColumn("sync_state", "cred_version", "ALTER TABLE sync_state ADD COLUMN cred_version TEXT NOT NULL DEFAULT ''");
+    hardenDbFilePermissions(dbPath);
     return new MailCache(db, options);
   }
 
