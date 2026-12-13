@@ -18,6 +18,9 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ios: {
     bundleIdentifier: "com.nxinbox.mobile",
     supportsTablet: false,
+    entitlements: {
+      "com.apple.security.application-groups": ["group.com.nxinbox.mobile"],
+    },
     infoPlist: {
       NSFaceIDUsageDescription: "用于外发邮件前的人类确认与生物识别解锁",
       NSCameraUsageDescription: "用于扫描桌面端 Nx Inbox 配对二维码",
@@ -29,7 +32,11 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       foregroundImage: "./assets/adaptive-icon.png",
       backgroundColor: "#0f766e",
     },
-    permissions: ["android.permission.CAMERA", "android.permission.USE_BIOMETRIC"],
+    permissions: [
+      "android.permission.CAMERA",
+      "android.permission.USE_BIOMETRIC",
+      "android.permission.POST_NOTIFICATIONS",
+    ],
     intentFilters: [
       {
         action: "VIEW",

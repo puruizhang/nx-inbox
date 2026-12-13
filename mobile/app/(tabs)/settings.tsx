@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -8,6 +8,7 @@ import {
   StyleSheet,
   Switch,
   Text,
+  TextInput,
   View,
 } from "react-native";
 import { useQuery } from "@tanstack/react-query";
@@ -16,6 +17,16 @@ import * as WebBrowser from "expo-web-browser";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { mobileApi } from "@/api/client";
 import { AppIcon } from "@/components/AppIcon";
+import {
+  saveAndTestUnifiedPush,
+  sendRelayTestPush,
+  syncPushSubscription,
+} from "@/push/push-service";
+import {
+  formatQuietHour,
+  validateUnifiedPushUrl,
+  type MobilePushEventName,
+} from "@/push/push-utils";
 import { useActiveInstance, useAppStore, type PushChannel } from "@/state/app-store";
 import { purgeInstanceQueries, purgeSensitiveMemoryCaches } from "@/state/query-client";
 import { MONO_FONT, RADIUS, useTheme, type ThemeMode } from "@/theme/tokens";
@@ -30,6 +41,10 @@ export default function SettingsScreen() {
   const biometricGateEnabled = useAppStore((s) => s.biometricGateEnabled);
   const zeroBodyOnly = useAppStore((s) => s.zeroBodyOnly);
   const pushChannel = useAppStore((s) => s.pushChannel);
+  const unifiedPushEndpoint = useAppStore((s) => s.unifiedPushEndpoint);
+  const pushEvents = useAppStore((s) => s.pushEvents);
+  const quietHours = useAppStore((s) => s.quietHours);
+  const sseStatus = useAppStore((s) => s.sseStatus);
 
   const switchInstance = useAppStore((s) => s.switchInstance);
   const logoutInstance = useAppStore((s) => s.logoutInstance);
@@ -37,9 +52,19 @@ export default function SettingsScreen() {
   const setBiometricGateEnabled = useAppStore((s) => s.setBiometricGateEnabled);
   const setZeroBodyOnly = useAppStore((s) => s.setZeroBodyOnly);
   const setPushChannel = useAppStore((s) => s.setPushChannel);
+  const setUnifiedPushEndpoint = useAppStore((s) => s.setUnifiedPushEndpoint);
+  const setPushEvents = useAppStore((s) => s.setPushEvents);
+  const setQuietHours = useAppStore((s) => s.setQuietHours);
 
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [endpointDraft, setEndpointDraft] = useState(unifiedPushEndpoint);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushNotice, setPushNotice] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  useEffect(() => {
+    setEndpointDraft(unifiedPushEndpoint);
+  }, [unifiedPushEndpoint]);
 
   const sendSummaryQuery = useQuery({
     queryKey: ["send-summary", activeInstance?.id ?? "none"],
@@ -128,8 +153,195 @@ export default function SettingsScreen() {
   const pushOptions: Array<{ value: PushChannel; label: string }> = [
     { value: "relay", label: "无状态中继" },
     { value: "unifiedpush", label: "UnifiedPush" },
-    { value: "foreground_sse", label: "仅前台 SSE" },
+    { value: "sse_only", label: "仅前台 SSE" },
   ];
+
+  const pushEventItems: Array<{
+    key: MobilePushEventName;
+    title: string;
+    subtitle: string;
+  }> = [
+    {
+      key: "draft.prepared",
+      title: "AI 新起草待确认草稿",
+      subtitle: "MCP / Agent 生成草稿进入 30 分钟发信闸门时提醒",
+    },
+    {
+      key: "approval.requested",
+      title: "同事跨人审批请求",
+      subtitle: "他人请求你确认外发邮件时高优先级提醒",
+    },
+    {
+      key: "draft.expiring",
+      title: "草稿即将过期提醒",
+      subtitle: "距离自动销毁不足 5 分钟时提醒",
+    },
+    {
+      key: "mail.received",
+      title: "新邮件到达",
+      subtitle: "监听到收件箱新邮件到达时零正文唤醒",
+    },
+  ];
+
+  const runPushSync = async (overrides?: {
+    mode?: PushChannel;
+    endpoint?: string;
+    events?: MobilePushEventName[];
+    quiet?: typeof quietHours;
+  }) => {
+    if (!activeInstance || pushBusy) return;
+    const mode = overrides?.mode ?? pushChannel;
+    const endpoint = overrides?.endpoint ?? endpointDraft;
+    const events = overrides?.events ?? pushEvents;
+    const quiet = overrides?.quiet ?? quietHours;
+
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      const res = await syncPushSubscription({
+        instance: activeInstance,
+        mode,
+        unifiedPushEndpoint: endpoint,
+        events,
+        quietHours: quiet,
+      });
+      if (!res.ok) {
+        setPushNotice({ text: res.message, isError: true });
+        return;
+      }
+      if (mode === "sse_only") {
+        setPushNotice({ text: "已切换为仅前台 SSE，服务端推送订阅已清除" });
+      } else if (mode === "unifiedpush") {
+        setPushNotice({ text: "已向自托管服务器同步 UnifiedPush 订阅" });
+      } else {
+        setPushNotice({ text: "设备推送令牌与零正文订阅规则已同步" });
+      }
+    } catch (err) {
+      setPushNotice({
+        text: err instanceof Error ? err.message : "同步推送订阅失败",
+        isError: true,
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSelectPushChannel = async (next: PushChannel) => {
+    await setPushChannel(next);
+    setPushNotice(null);
+    if (!activeInstance) return;
+    if (next === "sse_only" || next === "relay") {
+      await runPushSync({ mode: next });
+    } else if (next === "unifiedpush" && validateUnifiedPushUrl(endpointDraft).ok) {
+      await runPushSync({ mode: next, endpoint: endpointDraft });
+    }
+  };
+
+  const handleSaveAndTestUnifiedPush = async () => {
+    if (!activeInstance || pushBusy) return;
+    const trimmed = endpointDraft.trim();
+    const check = validateUnifiedPushUrl(trimmed);
+    if (!check.ok) {
+      setPushNotice({ text: check.message, isError: true });
+      return;
+    }
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      await setUnifiedPushEndpoint(check.url);
+      const res = await saveAndTestUnifiedPush({
+        instance: activeInstance,
+        unifiedPushEndpoint: check.url,
+        events: pushEvents,
+        quietHours,
+      });
+      if (!res.ok) {
+        setPushNotice({ text: res.message, isError: true });
+        return;
+      }
+      setPushNotice({
+        text: `保存并测试推送成功（HTTP ${res.delivery.httpStatus ?? 200}）`,
+      });
+    } catch (err) {
+      setPushNotice({
+        text: err instanceof Error ? err.message : "保存并测试推送失败",
+        isError: true,
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleRelayTest = async () => {
+    if (!activeInstance || pushBusy) return;
+    setPushBusy(true);
+    setPushNotice(null);
+    try {
+      const synced = await syncPushSubscription({
+        instance: activeInstance,
+        mode: "relay",
+        unifiedPushEndpoint: endpointDraft,
+        events: pushEvents,
+        quietHours,
+      });
+      if (!synced.ok) {
+        setPushNotice({ text: synced.message, isError: true });
+        return;
+      }
+      const tested = await sendRelayTestPush(activeInstance);
+      if (!tested.ok) {
+        setPushNotice({ text: tested.message, isError: true });
+        return;
+      }
+      setPushNotice({
+        text: `中继测试推送成功（HTTP ${tested.delivery.httpStatus ?? 200}）`,
+      });
+    } catch (err) {
+      setPushNotice({
+        text: err instanceof Error ? err.message : "测试推送失败",
+        isError: true,
+      });
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleToggleEvent = async (eventKey: MobilePushEventName, enabled: boolean) => {
+    const next = enabled
+      ? [...new Set([...pushEvents, eventKey])]
+      : pushEvents.filter((item) => item !== eventKey);
+    if (next.length === 0) {
+      setPushNotice({ text: "至少需要保留一类订阅事件", isError: true });
+      return;
+    }
+    await setPushEvents(next);
+    if (
+      activeInstance &&
+      (pushChannel === "relay" ||
+        (pushChannel === "unifiedpush" && validateUnifiedPushUrl(endpointDraft).ok))
+    ) {
+      await runPushSync({ events: next });
+    }
+  };
+
+  const handleUpdateQuietHours = async (
+    patch: Partial<typeof quietHours>,
+    syncImmediately: boolean,
+  ) => {
+    const next = { ...quietHours, ...patch };
+    await setQuietHours(next);
+    if (
+      syncImmediately &&
+      activeInstance &&
+      (pushChannel === "relay" ||
+        (pushChannel === "unifiedpush" && validateUnifiedPushUrl(endpointDraft).ok))
+    ) {
+      await runPushSync({ quiet: next });
+    }
+  };
+
+  const unifiedValidation =
+    endpointDraft.trim().length > 0 ? validateUnifiedPushUrl(endpointDraft) : null;
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: palette.bg }]} edges={["top"]}>
@@ -289,7 +501,7 @@ export default function SettingsScreen() {
 
         {/* Security & Appearance */}
         <View style={[styles.card, { backgroundColor: palette.card, borderColor: palette.layoutBorder }]}>
-          <Text style={[styles.cardTitle, { color: palette.ink }]}>外观、生物识别与零正文隐私</Text>
+          <Text style={[styles.cardTitle, { color: palette.ink }]}>外观与生物识别</Text>
 
           <Text style={[styles.subLabel, { color: palette.muted }]}>主题外观</Text>
           <View style={styles.pillGroup}>
@@ -335,14 +547,54 @@ export default function SettingsScreen() {
               trackColor={{ false: palette.uiBorder, true: palette.accent }}
             />
           </View>
+        </View>
+
+        {/* Zero-body Push & Foreground SSE */}
+        <View style={[styles.card, { backgroundColor: palette.card, borderColor: palette.layoutBorder }]}>
+          <View style={styles.cardHeaderRow}>
+            <Text style={[styles.cardTitle, { color: palette.ink }]}>零正文推送与实时唤醒</Text>
+            <View
+              style={[
+                styles.sseStatusChip,
+                {
+                  backgroundColor:
+                    sseStatus === "connected"
+                      ? palette.okBg
+                      : sseStatus === "connecting"
+                        ? palette.warnBg
+                        : palette.surfaceMuted,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.sseStatusText,
+                  {
+                    color:
+                      sseStatus === "connected"
+                        ? palette.ok
+                        : sseStatus === "connecting"
+                          ? palette.warn
+                          : palette.muted,
+                  },
+                ]}
+              >
+                {sseStatus === "connected"
+                  ? "SSE 在线"
+                  : sseStatus === "connecting"
+                    ? "重连中"
+                    : "SSE 离线"}
+              </Text>
+            </View>
+          </View>
 
           <View style={[styles.switchRow, { borderTopColor: palette.layoutBorder }]}>
             <View style={styles.flex}>
               <Text style={[styles.switchTitle, { color: palette.ink }]}>
-                纯零正文推送（Zero-Body）
+                纯零正文唤醒（Zero-Body）
               </Text>
               <Text style={[styles.switchSub, { color: palette.muted }]}>
-                开启后推送仅包含事件与 draftId，通知扩展绝不回源拉取主题预览
+                开启后仅展示安全兜底文案；关闭时应用直接回源自己的实例拉取标题与主题摘要
               </Text>
             </View>
             <Switch
@@ -352,7 +604,7 @@ export default function SettingsScreen() {
             />
           </View>
 
-          <Text style={[styles.subLabel, { color: palette.muted }]}>推送通道偏好</Text>
+          <Text style={[styles.subLabel, { color: palette.muted }]}>推送通道模式</Text>
           <View style={styles.pillGroup}>
             {pushOptions.map((opt) => {
               const active = pushChannel === opt.value;
@@ -361,7 +613,8 @@ export default function SettingsScreen() {
                   key={opt.value}
                   accessibilityRole="radio"
                   accessibilityState={{ checked: active }}
-                  onPress={() => void setPushChannel(opt.value)}
+                  disabled={pushBusy}
+                  onPress={() => void handleSelectPushChannel(opt.value)}
                   style={[
                     styles.choicePill,
                     {
@@ -382,6 +635,270 @@ export default function SettingsScreen() {
               );
             })}
           </View>
+
+          {pushChannel === "relay" ? (
+            <View style={[styles.modePanel, { backgroundColor: palette.surfaceSubtle, borderColor: palette.layoutBorder }]}>
+              <Text style={[styles.mutedHint, { color: palette.muted }]}>
+                通过系统通道（Android FCM / iOS APNs）投递不超过 512 字节的零正文唤醒载荷，服务端中继不接触任何邮件正文。
+              </Text>
+              <View style={styles.actionRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={pushBusy || !activeInstance}
+                  onPress={() => void runPushSync({ mode: "relay" })}
+                  style={[styles.secondaryActionBtn, { backgroundColor: palette.btnSecondaryBg, borderColor: palette.btnSecondaryBorder }]}
+                >
+                  <Text style={[styles.secondaryActionText, { color: palette.btnSecondaryFg }]}>
+                    注册并同步
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={pushBusy || !activeInstance}
+                  onPress={() => void handleRelayTest()}
+                  style={[styles.primaryActionBtn, { backgroundColor: palette.accent }]}
+                >
+                  {pushBusy ? (
+                    <ActivityIndicator size="small" color={palette.accentPrimaryFg} />
+                  ) : (
+                    <Text style={[styles.primaryActionText, { color: palette.accentPrimaryFg }]}>
+                      发送测试推送
+                    </Text>
+                  )}
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+
+          {pushChannel === "unifiedpush" ? (
+            <View style={[styles.modePanel, { backgroundColor: palette.surfaceSubtle, borderColor: palette.layoutBorder }]}>
+              <Text style={[styles.mutedHint, { color: palette.muted }]}>
+                填写自建 ntfy 或兼容 UnifiedPush 的 HTTPS 端点地址，服务器将直接推送零正文 JSON。
+              </Text>
+              <TextInput
+                value={endpointDraft}
+                onChangeText={(text) => {
+                  setEndpointDraft(text);
+                  setPushNotice(null);
+                }}
+                onEndEditing={() => {
+                  const trimmed = endpointDraft.trim();
+                  if (trimmed !== unifiedPushEndpoint) {
+                    void setUnifiedPushEndpoint(trimmed);
+                  }
+                }}
+                placeholder="https://ntfy.example.com/nx-inbox-topic"
+                placeholderTextColor={palette.disabledFg}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+                style={[
+                  styles.endpointInput,
+                  {
+                    backgroundColor: palette.card,
+                    borderColor:
+                      unifiedValidation && !unifiedValidation.ok
+                        ? palette.dangerBorder
+                        : palette.uiBorder,
+                    color: palette.ink,
+                  },
+                ]}
+              />
+              {unifiedValidation && !unifiedValidation.ok ? (
+                <Text style={[styles.validationHint, { color: palette.danger }]}>
+                  {unifiedValidation.message}
+                </Text>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                disabled={pushBusy || !activeInstance}
+                onPress={() => void handleSaveAndTestUnifiedPush()}
+                style={[styles.primaryActionBtn, { backgroundColor: palette.accent }]}
+              >
+                {pushBusy ? (
+                  <ActivityIndicator size="small" color={palette.accentPrimaryFg} />
+                ) : (
+                  <Text style={[styles.primaryActionText, { color: palette.accentPrimaryFg }]}>
+                    保存并测试推送
+                  </Text>
+                )}
+              </Pressable>
+            </View>
+          ) : null}
+
+          {pushChannel === "sse_only" ? (
+            <View style={[styles.modePanel, { backgroundColor: palette.surfaceSubtle, borderColor: palette.layoutBorder }]}>
+              <Text style={[styles.mutedHint, { color: palette.muted }]}>
+                仅在应用位于前台时保持 SSE 实时事件流，切入后台立即断开且不在服务端保存任何推送令牌。
+              </Text>
+            </View>
+          ) : null}
+
+          {pushNotice ? (
+            <View
+              style={[
+                styles.noticeBanner,
+                {
+                  backgroundColor: pushNotice.isError ? palette.dangerBg : palette.okBg,
+                  borderColor: pushNotice.isError ? palette.dangerBorder : palette.okBorder,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.noticeText,
+                  { color: pushNotice.isError ? palette.danger : palette.ok },
+                ]}
+              >
+                {pushNotice.text}
+              </Text>
+            </View>
+          ) : null}
+
+          {pushChannel !== "sse_only" ? (
+            <>
+              <Text style={[styles.subLabel, { color: palette.muted }]}>订阅事件类型</Text>
+              {pushEventItems.map((evt) => {
+                const checked = pushEvents.includes(evt.key);
+                return (
+                  <View
+                    key={evt.key}
+                    style={[styles.switchRow, { borderTopColor: palette.layoutBorder }]}
+                  >
+                    <View style={styles.flex}>
+                      <Text style={[styles.switchTitle, { color: palette.ink }]}>{evt.title}</Text>
+                      <Text style={[styles.switchSub, { color: palette.muted }]}>
+                        {evt.subtitle}
+                      </Text>
+                    </View>
+                    <Switch
+                      value={checked}
+                      disabled={pushBusy}
+                      onValueChange={(next) => void handleToggleEvent(evt.key, next)}
+                      trackColor={{ false: palette.uiBorder, true: palette.accent }}
+                    />
+                  </View>
+                );
+              })}
+
+              <View style={[styles.switchRow, { borderTopColor: palette.layoutBorder }]}>
+                <View style={styles.flex}>
+                  <Text style={[styles.switchTitle, { color: palette.ink }]}>夜间免打扰时段</Text>
+                  <Text style={[styles.switchSub, { color: palette.muted }]}>
+                    免打扰窗口内静默推送，减少非紧急打扰
+                  </Text>
+                </View>
+                <Switch
+                  value={quietHours.enabled}
+                  disabled={pushBusy}
+                  onValueChange={(next) => void handleUpdateQuietHours({ enabled: next }, true)}
+                  trackColor={{ false: palette.uiBorder, true: palette.accent }}
+                />
+              </View>
+
+              {quietHours.enabled ? (
+                <View style={[styles.quietPanel, { backgroundColor: palette.surfaceSubtle, borderColor: palette.layoutBorder }]}>
+                  <View style={styles.quietStepperRow}>
+                    <View style={styles.quietBox}>
+                      <Text style={[styles.quietLabel, { color: palette.muted }]}>开始时间</Text>
+                      <View style={styles.stepperControls}>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            void handleUpdateQuietHours(
+                              { startHour: (quietHours.startHour + 23) % 24 },
+                              false,
+                            )
+                          }
+                          style={[styles.stepBtn, { backgroundColor: palette.card, borderColor: palette.layoutBorder }]}
+                        >
+                          <Text style={[styles.stepBtnText, { color: palette.ink }]}>-</Text>
+                        </Pressable>
+                        <Text style={[styles.hourValue, { color: palette.ink }]}>
+                          {formatQuietHour(quietHours.startHour)}
+                        </Text>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            void handleUpdateQuietHours(
+                              { startHour: (quietHours.startHour + 1) % 24 },
+                              false,
+                            )
+                          }
+                          style={[styles.stepBtn, { backgroundColor: palette.card, borderColor: palette.layoutBorder }]}
+                        >
+                          <Text style={[styles.stepBtnText, { color: palette.ink }]}>+</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    <View style={styles.quietBox}>
+                      <Text style={[styles.quietLabel, { color: palette.muted }]}>结束时间</Text>
+                      <View style={styles.stepperControls}>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            void handleUpdateQuietHours(
+                              { endHour: (quietHours.endHour + 23) % 24 },
+                              false,
+                            )
+                          }
+                          style={[styles.stepBtn, { backgroundColor: palette.card, borderColor: palette.layoutBorder }]}
+                        >
+                          <Text style={[styles.stepBtnText, { color: palette.ink }]}>-</Text>
+                        </Pressable>
+                        <Text style={[styles.hourValue, { color: palette.ink }]}>
+                          {formatQuietHour(quietHours.endHour)}
+                        </Text>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            void handleUpdateQuietHours(
+                              { endHour: (quietHours.endHour + 1) % 24 },
+                              false,
+                            )
+                          }
+                          style={[styles.stepBtn, { backgroundColor: palette.card, borderColor: palette.layoutBorder }]}
+                        >
+                          <Text style={[styles.stepBtnText, { color: palette.ink }]}>+</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  </View>
+
+                  <View style={[styles.switchRow, { borderTopColor: palette.layoutBorder }]}>
+                    <View style={styles.flex}>
+                      <Text style={[styles.switchTitle, { color: palette.ink }]}>
+                        跨人审批穿透免打扰
+                      </Text>
+                      <Text style={[styles.switchSub, { color: palette.muted }]}>
+                        开启后 `approval.requested` 仍会在免打扰时段即时唤醒
+                      </Text>
+                    </View>
+                    <Switch
+                      value={quietHours.allowApprovals}
+                      disabled={pushBusy}
+                      onValueChange={(next) =>
+                        void handleUpdateQuietHours({ allowApprovals: next }, true)
+                      }
+                      trackColor={{ false: palette.uiBorder, true: palette.accent }}
+                    />
+                  </View>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={pushBusy || !activeInstance}
+                    onPress={() => void runPushSync()}
+                    style={[styles.secondaryActionBtn, { backgroundColor: palette.card, borderColor: palette.accentBorder }]}
+                  >
+                    <Text style={[styles.secondaryActionText, { color: palette.accent }]}>
+                      应用免打扰时段到服务器
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </>
+          ) : null}
         </View>
 
         {/* Logged-in devices */}
@@ -575,6 +1092,115 @@ const styles = StyleSheet.create({
   },
   switchTitle: { fontSize: 14, fontWeight: "700" },
   switchSub: { fontSize: 12, lineHeight: 17, marginTop: 2 },
+  sseStatusChip: {
+    borderRadius: RADIUS.pill,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+  },
+  sseStatusText: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  modePanel: {
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+  },
+  endpointInput: {
+    minHeight: 44,
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    fontSize: 13,
+    fontFamily: MONO_FONT,
+  },
+  validationHint: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  actionRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  primaryActionBtn: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: RADIUS.sm,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 12,
+  },
+  primaryActionText: {
+    fontSize: 13,
+    fontWeight: "800",
+  },
+  secondaryActionBtn: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 12,
+  },
+  secondaryActionText: {
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  noticeBanner: {
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  noticeText: {
+    fontSize: 12,
+    fontWeight: "600",
+    lineHeight: 17,
+  },
+  quietPanel: {
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+  },
+  quietStepperRow: {
+    flexDirection: "row",
+    gap: 10,
+  },
+  quietBox: {
+    flex: 1,
+    gap: 6,
+  },
+  quietLabel: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  stepperControls: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+  },
+  stepBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  stepBtnText: {
+    fontSize: 16,
+    fontWeight: "800",
+  },
+  hourValue: {
+    fontSize: 14,
+    fontWeight: "800",
+    fontFamily: MONO_FONT,
+    fontVariant: ["tabular-nums"],
+  },
   sessionRow: {
     borderRadius: RADIUS.md,
     borderWidth: 1,

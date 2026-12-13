@@ -18,6 +18,11 @@ import type {
 } from "@contract/index";
 import { getSessionToken, setSessionToken } from "@/auth/secure-store";
 import { getInstance, updateInstanceSessionMeta, type ServerInstanceRecord } from "@/db/sqlite";
+import type {
+  MobilePushEventName,
+  MobilePushTransport,
+  PushQuietHoursConfig,
+} from "@/push/push-utils";
 import { buildProbeCandidates, parseServerDateOffsetMs } from "./url-and-gate-utils";
 
 const REFRESH_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
@@ -242,6 +247,45 @@ export interface PresentedMessage extends MessageSummary {
     end?: string;
     organizer?: string;
   };
+}
+
+export interface UpsertPushSubscriptionPayload {
+  transport: MobilePushTransport;
+  endpointOrToken: string;
+  events: MobilePushEventName[];
+  quietHours?: PushQuietHoursConfig | null;
+}
+
+export interface MobilePushSubscriptionView {
+  id: string;
+  transport: MobilePushTransport;
+  events: MobilePushEventName[];
+  quietHours: PushQuietHoursConfig | null;
+  updatedAt: string;
+  lastError: string | null;
+}
+
+export interface PushTestDeliveryResult {
+  ok: boolean;
+  skipped: boolean;
+  deleted: boolean;
+  httpStatus: number | null;
+  errorCode: string | null;
+}
+
+export interface NotifyPreviewResponse {
+  event: MobilePushEventName;
+  resourceId: string;
+  title: string;
+  subtitle: string;
+  subjectPreview?: string;
+  expiresAt: string | null;
+}
+
+export type InstanceRef = InstanceId | Pick<ServerInstanceRecord, "id">;
+
+function resolveInstanceId(instance: InstanceRef): InstanceId {
+  return typeof instance === "string" ? instance : instance.id;
 }
 
 export type SessionExpiredListener = (instanceId: InstanceId) => void;
@@ -953,6 +997,63 @@ export const mobileApi = {
       method: "POST",
       body: JSON.stringify({ handoff, codeVerifier }),
     });
+    return data;
+  },
+
+  async upsertPushSubscription(
+    instance: InstanceRef,
+    payload: UpsertPushSubscriptionPayload,
+  ): Promise<MobilePushSubscriptionView> {
+    const { data } = await authedRequest<{ ok: boolean; subscription: MobilePushSubscriptionView }>(
+      resolveInstanceId(instance),
+      "/api/mobile/push/subscription",
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    );
+    return data.subscription;
+  },
+
+  async deletePushSubscription(
+    instance: InstanceRef,
+  ): Promise<{ ok: boolean; deleted: boolean }> {
+    const { data } = await authedRequest<{ ok: boolean; deleted: boolean }>(
+      resolveInstanceId(instance),
+      "/api/mobile/push/subscription",
+      { method: "DELETE" },
+    );
+    return data;
+  },
+
+  async sendTestPush(instance: InstanceRef): Promise<PushTestDeliveryResult> {
+    const { data } = await authedRequest<PushTestDeliveryResult>(
+      resolveInstanceId(instance),
+      "/api/mobile/push/test",
+      { method: "POST" },
+    );
+    return data;
+  },
+
+  async fetchNotifyPreview(
+    instance: InstanceRef,
+    event: MobilePushEventName,
+    resourceId: string,
+    includeSubject = false,
+    mailboxId?: string,
+  ): Promise<NotifyPreviewResponse> {
+    const qs = new URLSearchParams({
+      event,
+      id: resourceId,
+      includeSubject: includeSubject ? "1" : "0",
+    });
+    if (mailboxId) {
+      qs.set("mailboxId", mailboxId);
+    }
+    const { data } = await authedRequest<NotifyPreviewResponse>(
+      resolveInstanceId(instance),
+      `/api/mobile/notify-preview?${qs.toString()}`,
+    );
     return data;
   },
 };

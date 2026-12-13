@@ -41,6 +41,7 @@ export default function GateQueueScreen() {
   const router = useRouter();
   const activeInstance = useActiveInstance();
   const clockOffsets = useAppStore((s) => s.clockOffsetByInstance);
+  const sseStatus = useAppStore((s) => s.sseStatus);
 
   const [filter, setFilter] = useState<GateTabFilter>("pending");
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -82,6 +83,31 @@ export default function GateQueueScreen() {
   const activeQuery = filter === "pending" ? pendingQuery : historyQuery;
   const items = useMemo(() => activeQuery.data ?? [], [activeQuery.data]);
   const clockOffsetMs = activeInstance ? (clockOffsets[activeInstance.id] ?? 0) : 0;
+
+  const sseBadge =
+    sseStatus === "connected"
+      ? {
+          label: "SSE 在线",
+          bg: palette.okBg,
+          fg: palette.ok,
+          border: palette.okBorder,
+          dot: palette.ok,
+        }
+      : sseStatus === "connecting"
+        ? {
+            label: "重连中",
+            bg: palette.warnBg,
+            fg: palette.warn,
+            border: palette.warnBorder,
+            dot: palette.warn,
+          }
+        : {
+            label: "SSE 离线",
+            bg: palette.surfaceMuted,
+            fg: palette.muted,
+            border: palette.layoutBorder,
+            dot: palette.disabledFg,
+          };
 
   const renderCard = ({ item }: { item: UnifiedGateQueueItem }) => {
     const remainingMs = computeRemainingMs(item.expiresAt, clockOffsetMs, nowMs);
@@ -248,17 +274,28 @@ export default function GateQueueScreen() {
             </Text>
           ) : null}
         </View>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="刷新发信闸门"
-          onPress={() => void activeQuery.refetch()}
-          style={[
-            styles.refreshBtn,
-            { backgroundColor: palette.card, borderColor: palette.layoutBorder },
-          ]}
-        >
-          <AppIcon name="refresh" size={18} color={palette.accent} />
-        </Pressable>
+        <View style={styles.headerRight}>
+          <View
+            style={[
+              styles.sseBadge,
+              { backgroundColor: sseBadge.bg, borderColor: sseBadge.border },
+            ]}
+          >
+            <View style={[styles.sseDot, { backgroundColor: sseBadge.dot }]} />
+            <Text style={[styles.sseBadgeText, { color: sseBadge.fg }]}>{sseBadge.label}</Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="刷新发信闸门"
+            onPress={() => void activeQuery.refetch()}
+            style={[
+              styles.refreshBtn,
+              { backgroundColor: palette.card, borderColor: palette.layoutBorder },
+            ]}
+          >
+            <AppIcon name="refresh" size={18} color={palette.accent} />
+          </Pressable>
+        </View>
       </View>
 
       <View
@@ -383,6 +420,29 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   headerLeft: { flex: 1 },
+  headerRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  sseBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+    borderWidth: 1,
+  },
+  sseDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  sseBadgeText: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
   screenTitle: { fontSize: 24, fontWeight: "800", letterSpacing: -0.3 },
   instanceSub: { fontSize: 12, marginTop: 2 },
   refreshBtn: {

@@ -18,9 +18,19 @@ import {
   type ServerInstanceRecord,
 } from "@/db/sqlite";
 import type { ThemeMode } from "@/theme/tokens";
+import {
+  DEFAULT_PUSH_EVENTS,
+  DEFAULT_QUIET_HOURS,
+  parsePushEventsJson,
+  parseQuietHoursJson,
+  type MobilePushEventName,
+  type PushMode,
+  type PushQuietHoursConfig,
+} from "@/push/push-utils";
+import type { SseConnectionStatus } from "@/push/sse-client";
 import { draftGateReducer } from "./gate-machine";
 
-export type PushChannel = "relay" | "unifiedpush" | "foreground_sse";
+export type PushChannel = PushMode;
 
 export interface ComposeForwardAttachmentRef {
   index?: number;
@@ -81,6 +91,10 @@ interface AppStoreState {
   biometricGateEnabled: boolean;
   zeroBodyOnly: boolean;
   pushChannel: PushChannel;
+  unifiedPushEndpoint: string;
+  pushEvents: MobilePushEventName[];
+  quietHours: PushQuietHoursConfig;
+  sseStatus: SseConnectionStatus;
   selectedConnectionId: string | null;
   selectedMailboxId: MailboxId | null;
   composeHandoff: ComposeDraftHandoff | null;
@@ -95,6 +109,10 @@ interface AppStoreState {
   setBiometricGateEnabled: (enabled: boolean) => Promise<void>;
   setZeroBodyOnly: (enabled: boolean) => Promise<void>;
   setPushChannel: (channel: PushChannel) => Promise<void>;
+  setUnifiedPushEndpoint: (endpoint: string) => Promise<void>;
+  setPushEvents: (events: MobilePushEventName[]) => Promise<void>;
+  setQuietHours: (quietHours: PushQuietHoursConfig) => Promise<void>;
+  setSseStatus: (status: SseConnectionStatus) => void;
   setSelectedConnectionId: (connectionId: string | null) => void;
   setSelectedMailboxId: (mailboxId: MailboxId | null) => void;
   selectMailboxFolder: (connectionId: string | null, mailboxId: MailboxId | null) => void;
@@ -113,6 +131,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   biometricGateEnabled: true,
   zeroBodyOnly: true,
   pushChannel: "relay",
+  unifiedPushEndpoint: "",
+  pushEvents: [...DEFAULT_PUSH_EVENTS],
+  quietHours: { ...DEFAULT_QUIET_HOURS },
+  sseStatus: "offline",
   selectedConnectionId: null,
   selectedMailboxId: null,
   composeHandoff: null,
@@ -143,7 +165,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const zeroBodyOnly = prefs.zeroBodyOnly !== "0";
     const pushPref = prefs.pushChannel;
     const pushChannel: PushChannel =
-      pushPref === "unifiedpush" || pushPref === "foreground_sse" ? pushPref : "relay";
+      pushPref === "unifiedpush"
+        ? "unifiedpush"
+        : pushPref === "sse_only" || pushPref === "foreground_sse"
+          ? "sse_only"
+          : "relay";
+    const unifiedPushEndpoint = prefs.unifiedPushEndpoint ?? "";
+    const pushEvents = parsePushEventsJson(prefs.pushEvents);
+    const quietHours = parseQuietHoursJson(prefs.quietHours);
 
     set({
       hydrated: true,
@@ -153,6 +182,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       biometricGateEnabled,
       zeroBodyOnly,
       pushChannel,
+      unifiedPushEndpoint,
+      pushEvents,
+      quietHours,
     });
   },
 
@@ -254,6 +286,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   async setPushChannel(channel) {
     await setPreference("pushChannel", channel);
     set({ pushChannel: channel });
+  },
+
+  async setUnifiedPushEndpoint(endpoint) {
+    await setPreference("unifiedPushEndpoint", endpoint);
+    set({ unifiedPushEndpoint: endpoint });
+  },
+
+  async setPushEvents(events) {
+    await setPreference("pushEvents", JSON.stringify(events));
+    set({ pushEvents: events });
+  },
+
+  async setQuietHours(quietHours) {
+    await setPreference("quietHours", JSON.stringify(quietHours));
+    set({ quietHours });
+  },
+
+  setSseStatus(status) {
+    set({ sseStatus: status });
   },
 
   setSelectedConnectionId(connectionId) {

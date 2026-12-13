@@ -2,16 +2,24 @@ import React, { useEffect, useRef } from "react";
 import { AppState, type AppStateStatus, Platform } from "react-native";
 import { QueryClientProvider } from "@tanstack/react-query";
 import * as Linking from "expo-linking";
-import { Stack, usePathname, useRouter } from "expo-router";
+import * as Notifications from "expo-notifications";
+import { Stack, usePathname, useRouter, type Href } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import {
   registerClockOffsetListener,
   registerSessionExpiredListener,
+  resolveValidSessionToken,
 } from "@/api/client";
-import { useAppStore } from "@/state/app-store";
-import { purgeSensitiveMemoryCaches, queryClient } from "@/state/query-client";
+import {
+  configureForegroundNotificationHandler,
+  hydrateForegroundNotification,
+} from "@/push/push-service";
+import { extractNotificationData, resolveNotificationRoute } from "@/push/push-utils";
+import { MobileSseClient } from "@/push/sse-client";
+import { useActiveInstance, useAppStore } from "@/state/app-store";
+import { draftDetailQueryKey, purgeSensitiveMemoryCaches, queryClient } from "@/state/query-client";
 import { useTheme } from "@/theme/tokens";
 
 const BACKGROUND_PURGE_THRESHOLD_MS = 60_000;
@@ -47,17 +55,96 @@ function RootNavigator() {
   const hydrate = useAppStore((s) => s.hydrate);
   const hydrated = useAppStore((s) => s.hydrated);
   const activeInstanceId = useAppStore((s) => s.activeInstanceId);
+  const activeInstance = useActiveInstance();
   const sessionExpiredInstanceId = useAppStore((s) => s.sessionExpiredInstanceId);
   const clearSessionExpired = useAppStore((s) => s.clearSessionExpired);
 
   const backgroundAtRef = useRef<number | null>(null);
   const pendingDeepLinkRef = useRef<string | null>(null);
+  const pendingNotificationRouteRef = useRef<string | null>(null);
+  const handledNotificationIdsRef = useRef<Set<string>>(new Set());
   const pathnameRef = useRef(pathname);
   pathnameRef.current = pathname;
 
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
+
+  useEffect(() => {
+    configureForegroundNotificationHandler();
+    const receivedSub = Notifications.addNotificationReceivedListener((notification) => {
+      const state = useAppStore.getState();
+      const instance =
+        state.instances.find((item) => item.id === state.activeInstanceId) ?? null;
+      void hydrateForegroundNotification(notification, {
+        instance,
+        zeroBodyOnly: state.zeroBodyOnly,
+      });
+    });
+    return () => receivedSub.remove();
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated || !activeInstance) {
+      useAppStore.getState().setSseStatus("offline");
+      return;
+    }
+
+    const sseClient = new MobileSseClient({
+      baseUrl: activeInstance.baseUrl,
+      getSessionToken: () => resolveValidSessionToken(activeInstance),
+      onStatusChange: (status) => {
+        useAppStore.getState().setSseStatus(status);
+      },
+      onUnauthorized: () => {
+        purgeSensitiveMemoryCaches();
+        useAppStore.getState().markSessionExpired(activeInstance.id);
+      },
+      onEvent: (frame) => {
+        let parsed: Record<string, unknown> = {};
+        if (frame.data) {
+          try {
+            const raw: unknown = JSON.parse(frame.data);
+            if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+              parsed = raw as Record<string, unknown>;
+            }
+          } catch {
+          }
+        }
+        const eventName =
+          frame.event === "message" && typeof parsed.event === "string"
+            ? parsed.event
+            : frame.event;
+        const resourceId = typeof parsed.resourceId === "string" ? parsed.resourceId : "";
+
+        if (
+          eventName === "draft.prepared" ||
+          eventName === "approval.requested" ||
+          eventName === "draft.expiring"
+        ) {
+          void queryClient.invalidateQueries({ queryKey: ["gate-queue", activeInstance.id] });
+          void queryClient.invalidateQueries({ queryKey: ["gate", activeInstance.id] });
+          if (resourceId) {
+            void queryClient.invalidateQueries({
+              queryKey: draftDetailQueryKey(activeInstance.id, resourceId),
+            });
+          }
+          return;
+        }
+
+        if (eventName === "mail.received") {
+          void queryClient.invalidateQueries({ queryKey: ["inbox-headers", activeInstance.id] });
+          void queryClient.invalidateQueries({ queryKey: ["inbox", activeInstance.id] });
+        }
+      },
+    });
+
+    sseClient.start();
+    return () => {
+      sseClient.stop();
+      useAppStore.getState().setSseStatus("offline");
+    };
+  }, [hydrated, activeInstance]);
 
   useEffect(() => {
     registerSessionExpiredListener((instanceId) => {
@@ -142,15 +229,67 @@ function RootNavigator() {
   }, [router]);
 
   useEffect(() => {
-    if (!hydrated || !pendingDeepLinkRef.current) return;
-    const queued = pendingDeepLinkRef.current;
-    pendingDeepLinkRef.current = null;
-    const parsed = parseDeepLink(queued);
-    if (!parsed) return;
-    if (parsed.kind === "pair") {
-      router.push({ pathname: "/(auth)/login", params: { pairUrl: parsed.rawUrl } });
-    } else if (parsed.kind === "gate" && activeInstanceId) {
-      router.push({ pathname: "/gate/[draftId]", params: { draftId: parsed.draftId } });
+    const handleNotificationResponse = (response: Notifications.NotificationResponse) => {
+      const reqId = response.notification.request.identifier;
+      if (reqId && handledNotificationIdsRef.current.has(reqId)) {
+        return;
+      }
+      const data = extractNotificationData(response);
+      const route = resolveNotificationRoute(data);
+      if (!route) return;
+      if (reqId) {
+        handledNotificationIdsRef.current.add(reqId);
+      }
+      void Notifications.clearLastNotificationResponseAsync().catch(() => undefined);
+
+      const state = useAppStore.getState();
+      if (!state.hydrated) {
+        pendingNotificationRouteRef.current = route;
+        return;
+      }
+      if (!state.activeInstanceId) {
+        router.replace("/(auth)/login");
+        return;
+      }
+      router.push(route as Href);
+    };
+
+    void Notifications.getLastNotificationResponseAsync()
+      .then((lastResponse) => {
+        if (lastResponse) {
+          handleNotificationResponse(lastResponse);
+        }
+      })
+      .catch(() => undefined);
+
+    const responseSub = Notifications.addNotificationResponseReceivedListener(
+      handleNotificationResponse,
+    );
+    return () => responseSub.remove();
+  }, [router]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    if (pendingDeepLinkRef.current) {
+      const queued = pendingDeepLinkRef.current;
+      pendingDeepLinkRef.current = null;
+      const parsed = parseDeepLink(queued);
+      if (parsed) {
+        if (parsed.kind === "pair") {
+          router.push({ pathname: "/(auth)/login", params: { pairUrl: parsed.rawUrl } });
+        } else if (parsed.kind === "gate" && activeInstanceId) {
+          router.push({ pathname: "/gate/[draftId]", params: { draftId: parsed.draftId } });
+        }
+      }
+    }
+    if (pendingNotificationRouteRef.current) {
+      const queuedRoute = pendingNotificationRouteRef.current;
+      pendingNotificationRouteRef.current = null;
+      if (activeInstanceId) {
+        router.push(queuedRoute as Href);
+      } else {
+        router.replace("/(auth)/login");
+      }
     }
   }, [hydrated, activeInstanceId, router]);
 
