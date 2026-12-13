@@ -67,10 +67,14 @@ function hashState(state: string): string {
 export type OAuthStateAudience = {
   provider: "microsoft" | "google";
   tenant: string;
+  client?: "web" | "mobile";
+  codeChallenge?: string;
 };
 
+export type OAuthStateEntry = { userId: string; expiresAt: number } & OAuthStateAudience;
+
 export class OAuthStateStore {
-  private readonly entries = new Map<string, { userId: string; expiresAt: number } & OAuthStateAudience>();
+  private readonly entries = new Map<string, OAuthStateEntry>();
 
   constructor(
     private readonly ttlMs = 10 * 60 * 1000,
@@ -88,8 +92,32 @@ export class OAuthStateStore {
       expiresAt: nowMs + this.ttlMs,
       provider: audience?.provider ?? "microsoft",
       tenant: audience?.tenant?.trim() || "organizations",
+      ...(audience?.client ? { client: audience.client } : {}),
+      ...(audience?.codeChallenge ? { codeChallenge: audience.codeChallenge } : {}),
     });
     return state;
+  }
+
+  peek(state: string): OAuthStateEntry | null {
+    if (!state) return null;
+    const key = hashState(state);
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= this.now()) {
+      this.entries.delete(key);
+      return null;
+    }
+    return { ...entry };
+  }
+
+  takeByState(state: string): OAuthStateEntry | null {
+    if (!state) return null;
+    const key = hashState(state);
+    const entry = this.entries.get(key);
+    this.entries.delete(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= this.now()) return null;
+    return { ...entry };
   }
 
   take(state: string, userId: string): OAuthStateAudience | null {
@@ -99,7 +127,12 @@ export class OAuthStateStore {
     if (!entry) return null;
     if (entry.userId !== userId) return null;
     if (entry.expiresAt <= this.now()) return null;
-    return { provider: entry.provider, tenant: entry.tenant };
+    return {
+      provider: entry.provider,
+      tenant: entry.tenant,
+      ...(entry.client ? { client: entry.client } : {}),
+      ...(entry.codeChallenge ? { codeChallenge: entry.codeChallenge } : {}),
+    };
   }
 
   consume(state: string, userId: string): "ok" | "invalid" {

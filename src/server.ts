@@ -1786,6 +1786,7 @@ async function restInner(
   const requestPath = req.url.split("?")[0];
   if (
     !req.url.startsWith("/api/mail/") &&
+    !req.url.startsWith("/api/mobile/") &&
     !req.url.startsWith("/api/audit") &&
     requestPath !== "/api/account/send-policy" &&
     requestPath !== "/api/account/webhooks" &&
@@ -1796,10 +1797,12 @@ async function restInner(
     json(res, 403, { ok: false, error: "csrf_blocked", message: "拒绝跨站修改请求" });
     return true;
   }
+  const hasBearerHeader = /^bearer\s+/i.test((req.headers.authorization ?? "").trim());
   const sessionIdentity = accountIdentity(req);
+  const hasSessionCredential = Boolean(req.headers.cookie || req.headers["x-nx-session"]);
   const identity =
     sessionIdentity ??
-    (req.headers.cookie ? null : auth(req) ?? accountBearerIdentity(req));
+    (hasSessionCredential ? null : auth(req) ?? accountBearerIdentity(req));
   const requestProviders = accountProviders(
     req,
     ctx.providers,
@@ -2076,50 +2079,68 @@ async function restInner(
       return true;
     }
     if (req.method === "GET" && parsed.pathname === "/api/mail/approvals") {
-      if (!sessionIdentity || /^Bearer\s/i.test(req.headers.authorization ?? "")) {
+      if (hasBearerHeader) {
         json(res, 403, { ok: false, error: "session_required" });
         return true;
       }
-      if (!identity?.userId) {
+      if (!sessionIdentity?.userId) {
         json(res, 401, { ok: false, error: "unauthorized", message: "请先登录" });
         return true;
       }
-      if (scopeError(res, identity, "draft")) return true;
+      if (scopeError(res, sessionIdentity, "draft")) return true;
       if (!ctx.store) throw new DraftStoreUnavailableError();
       const bucket = parsed.searchParams.get("bucket") ?? "pending";
       if (bucket !== "pending" && bucket !== "mine" && bucket !== "rejected") {
         json(res, 400, { ok: false, error: "invalid_bucket", message: "审批筛选无效" });
         return true;
       }
-      const confirmIds = connectionIdsAtLevel(identity.userId, "confirm");
+      const confirmIds = connectionIdsAtLevel(sessionIdentity.userId, "confirm");
       const drafts =
         bucket === "mine"
-          ? ctx.store.listDrafts(identity.actor, ctx.now())
+          ? ctx.store.listDrafts(sessionIdentity.actor, ctx.now())
           : bucket === "pending"
             ? ctx.store.listDraftsForMailboxKeys(confirmIds, ctx.now(), {
                 status: "prepared",
-                excludeOwner: identity.actor,
+                excludeOwner: sessionIdentity.actor,
               })
             : [
-                ...ctx.store.listDrafts(identity.actor, ctx.now(), { status: "rejected" }),
+                ...ctx.store.listDrafts(sessionIdentity.actor, ctx.now(), { status: "rejected" }),
                 ...ctx.store.listDraftsForMailboxKeys(confirmIds, ctx.now(), {
                   status: "rejected",
-                  excludeOwner: identity.actor,
+                  excludeOwner: sessionIdentity.actor,
                 }),
               ];
       const seen = new Set<string>();
       const unique = drafts.filter((draft) => (seen.has(draft.id) ? false : seen.add(draft.id)));
       json(res, 200, {
         bucket,
-        drafts: await approvalItems(ctx, identity.userId, unique, requestProviders),
+        drafts: await approvalItems(ctx, sessionIdentity.userId, unique, requestProviders),
       });
+      return true;
+    }
+    if (req.method === "GET" && parsed.pathname === "/api/mobile/send-summary") {
+      if (hasBearerHeader) {
+        json(res, 403, { ok: false, error: "session_required", message: "仅允许登录会话访问" });
+        return true;
+      }
+      if (!sessionIdentity?.userId) {
+        json(res, 401, { ok: false, error: "unauthorized", message: "请先登录" });
+        return true;
+      }
+      const policy = readSendPolicy(sessionIdentity.userId);
+      const dryRun = policy.dryRunOverride === null ? effectiveDryRun() : policy.dryRunOverride;
+      const hourlyLimit = parseHourlyLimit(process.env.NX_INBOX_SEND_HOURLY_LIMIT);
+      const since = new Date(ctx.now().getTime() - 60 * 60 * 1000);
+      const hourlyUsed = ctx.store?.submissionsSince(sessionIdentity.userId, since) ?? 0;
+      const hourlyRemaining = Math.max(0, hourlyLimit - hourlyUsed);
+      json(res, 200, { dryRun, hourlyLimit, hourlyUsed, hourlyRemaining });
       return true;
     }
     if (
       (req.method === "GET" || req.method === "POST") &&
       parsed.pathname === "/api/account/send-policy"
     ) {
-      if (/^Bearer\s/i.test(req.headers.authorization ?? "")) {
+      if (hasBearerHeader) {
         json(res, 403, { ok: false, error: "session_required", message: "发送策略仅允许登录会话访问" });
         return true;
       }
@@ -2159,7 +2180,7 @@ async function restInner(
       parsed.pathname === "/api/account/webhooks" ||
       parsed.pathname.startsWith("/api/account/webhooks/")
     ) {
-      if (/^Bearer\s/i.test(req.headers.authorization ?? "")) {
+      if (hasBearerHeader) {
         json(res, 403, { ok: false, error: "session_required", message: "Webhook 管理仅允许登录会话访问" });
         return true;
       }
@@ -2398,7 +2419,7 @@ async function restInner(
         });
         return true;
       }
-      if (viewed.draft.owner !== identity!.actor && (!sessionIdentity || /^Bearer\s/i.test(req.headers.authorization ?? ""))) {
+      if (viewed.draft.owner !== identity!.actor && (!sessionIdentity || hasBearerHeader)) {
         json(res, 403, { ok: false, error: "session_required" });
         return true;
       }
@@ -2866,8 +2887,14 @@ async function handleRequest(
         req.url = `${requestUrl.pathname}${requestUrl.search}`;
       }
     }
-    if (req.method === "GET" && req.url === "/health")
-      return void json(res, 200, { ok: true, service: "nx-inbox", version: "0.9.1" });
+    if (req.method === "GET" && req.url?.split("?")[0] === "/health")
+      return void json(res, 200, {
+        ok: true,
+        service: "nx-inbox",
+        version: "0.9.1",
+        publicBase,
+        mobileApiVersion: 1,
+      });
     if (await accountRoutes(req, res, ctx.providers)) return;
     if (await rest(req, res, ctx)) return;
     if (serveWeb(req, res)) return;

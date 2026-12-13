@@ -20,6 +20,7 @@ WORKDIR /app/web
 COPY web/package*.json ./
 ARG NPM_REGISTRY=https://registry.npmjs.org
 RUN npm config set registry "$NPM_REGISTRY" && npm ci
+COPY src/contract /app/src/contract
 COPY web ./
 RUN npm run build
 

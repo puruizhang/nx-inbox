@@ -46,6 +46,7 @@ import {
   type MemberRole,
   type TokenProfile,
 } from "./access-policy.js";
+import type { MobilePlatform, MobileSessionInfo, SessionPlatform } from "./contract/index.js";
 
 const scrypt = promisify(scryptCallback);
 const cookieName = "nx_inbox_session";
@@ -99,6 +100,7 @@ export async function initializeAccounts(): Promise<void> {
   migrateMailboxColumns();
   migrateOauthColumns();
   migrateAccessPolicy();
+  migrateSessionColumns();
   hardenDbFilePermissions(currentDbPath);
 }
 
@@ -177,6 +179,110 @@ function migrateAccessPolicy(): void {
   `);
 }
 
+function migrateSessionColumns(): void {
+  if (!db) return;
+  const existing = new Set(
+    (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>).map((column) => column.name),
+  );
+  const additions: Array<[string, string]> = [
+    ["client_type", "ALTER TABLE sessions ADD COLUMN client_type TEXT NOT NULL DEFAULT 'web'"],
+    ["session_id", "ALTER TABLE sessions ADD COLUMN session_id TEXT"],
+    ["device_name", "ALTER TABLE sessions ADD COLUMN device_name TEXT"],
+    ["platform", "ALTER TABLE sessions ADD COLUMN platform TEXT NOT NULL DEFAULT 'web'"],
+    ["created_at", "ALTER TABLE sessions ADD COLUMN created_at TEXT"],
+    ["last_seen_at", "ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER"],
+    ["grace_token_hash", "ALTER TABLE sessions ADD COLUMN grace_token_hash TEXT"],
+    ["grace_expires_at", "ALTER TABLE sessions ADD COLUMN grace_expires_at INTEGER"],
+  ];
+  for (const [column, ddl] of additions) {
+    if (!existing.has(column)) db.exec(ddl);
+  }
+  const missingIds = db
+    .prepare("SELECT token_hash FROM sessions WHERE session_id IS NULL OR session_id = ''")
+    .all() as Array<{ token_hash: string }>;
+  if (missingIds.length > 0) {
+    const update = db.prepare("UPDATE sessions SET session_id=? WHERE token_hash=?");
+    db.transaction(() => {
+      for (const row of missingIds) {
+        update.run(`sess_${randomBytes(12).toString("hex")}`, row.token_hash);
+      }
+    })();
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_session_id ON sessions(session_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_grace_token_hash ON sessions(grace_token_hash);
+  `);
+}
+
+export type OAuthHandoffEntry = {
+  userId: string;
+  provider: "microsoft" | "google";
+  tenant: string;
+  authCode: string;
+  codeChallenge: string;
+  expiresAt: number;
+};
+
+export class OAuthHandoffStore {
+  private readonly entries = new Map<string, OAuthHandoffEntry>();
+
+  constructor(
+    private readonly ttlMs = 60 * 1000,
+    public now: () => number = () => Date.now(),
+  ) {}
+
+  issue(input: Omit<OAuthHandoffEntry, "expiresAt">): string {
+    const nowMs = this.now();
+    for (const [key, entry] of this.entries) {
+      if (entry.expiresAt <= nowMs) this.entries.delete(key);
+    }
+    const code = randomBytes(32).toString("base64url");
+    this.entries.set(hash(code), {
+      ...input,
+      expiresAt: nowMs + this.ttlMs,
+    });
+    return code;
+  }
+
+  take(handoffCode: string): OAuthHandoffEntry | null {
+    if (!handoffCode) return null;
+    const key = hash(handoffCode);
+    const entry = this.entries.get(key);
+    this.entries.delete(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= this.now()) return null;
+    return entry;
+  }
+}
+
+export const oauthHandoffStore = new OAuthHandoffStore();
+
+export type SessionRevokedEvent = {
+  userId: string;
+  sessionId?: string;
+  tokenHash?: string;
+  all?: boolean;
+};
+type SessionRevokedListener = (event: SessionRevokedEvent) => void;
+const sessionRevokedListeners = new Set<SessionRevokedListener>();
+
+export function registerSessionRevokedListener(listener: SessionRevokedListener): () => void {
+  sessionRevokedListeners.add(listener);
+  return () => {
+    sessionRevokedListeners.delete(listener);
+  };
+}
+
+function emitSessionRevoked(event: SessionRevokedEvent): void {
+  for (const listener of sessionRevokedListeners) {
+    try {
+      listener(event);
+    } catch {
+    }
+  }
+}
+
 export const oauthStateStore = new OAuthStateStore();
 
 export type MailboxChangeEvent = {
@@ -230,20 +336,122 @@ function parseCookies(req: IncomingMessage): Record<string, string> {
   }
   return cookies;
 }
-function currentUser(req: IncomingMessage): { id: string; email: string; verified: boolean; laterConnect: boolean; role: MemberRole } | null {
-  if (!db) return null;
-  const token = parseCookies(req)[cookieName];
-  if (!token) return null;
-  const row = db.prepare(`SELECT u.id, u.email, u.verified, u.later_connect AS laterConnect, u.role AS role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`).get(hash(token), Date.now()) as { id: string; email: string; verified: number; laterConnect: number; role: string } | undefined;
-  return row ? { id: row.id, email: row.email, verified: !!row.verified, laterConnect: !!row.laterConnect, role: isMemberRole(row.role) ? row.role : "member" } : null;
+const MOBILE_SESSION_TTL_MS = 30 * 86400000;
+const MOBILE_GRACE_MS = 120_000;
+const MOBILE_LAST_SEEN_THROTTLE_MS = 5 * 60 * 1000;
+const MOBILE_PAIR_TTL_MS = 3 * 60 * 1000;
+const MOBILE_PLATFORMS = new Set<MobilePlatform>(["ios", "android", "other"]);
+const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
+
+export type SessionUser = {
+  id: string;
+  email: string;
+  verified: boolean;
+  laterConnect: boolean;
+  role: MemberRole;
+};
+
+export type SessionContext = {
+  user: SessionUser;
+  clientType: "web" | "mobile";
+  sessionId: string;
+  tokenHash: string;
+};
+
+function hasBearerAuth(req: IncomingMessage): boolean {
+  const value = req.headers.authorization;
+  return typeof value === "string" && /^bearer\s+/i.test(value.trim());
 }
+
+export function currentSessionContext(req: IncomingMessage): SessionContext | null {
+  if (!db) return null;
+  const now = Date.now();
+  const cookieToken = parseCookies(req)[cookieName];
+  if (cookieToken) {
+    const row = db.prepare(
+      `SELECT u.id, u.email, u.verified, u.later_connect AS laterConnect, u.role AS role,
+              s.session_id AS sessionId, s.token_hash AS tokenHash
+       FROM sessions s
+       JOIN users u ON u.id=s.user_id
+       WHERE s.token_hash=? AND s.client_type='web' AND s.expires_at>?`,
+    ).get(hash(cookieToken), now) as
+      | { id: string; email: string; verified: number; laterConnect: number; role: string; sessionId: string | null; tokenHash: string }
+      | undefined;
+    if (!row) return null;
+    let sessionId = row.sessionId ?? "";
+    if (!sessionId) {
+      sessionId = `sess_${randomBytes(12).toString("hex")}`;
+      db.prepare("UPDATE sessions SET session_id=? WHERE token_hash=?").run(sessionId, row.tokenHash);
+    }
+    return {
+      user: {
+        id: row.id,
+        email: row.email,
+        verified: !!row.verified,
+        laterConnect: !!row.laterConnect,
+        role: isMemberRole(row.role) ? row.role : "member",
+      },
+      clientType: "web",
+      sessionId,
+      tokenHash: row.tokenHash,
+    };
+  }
+  // Fail-closed for mobile X-Nx-Session when Authorization: Bearer is also sent.
+  // (Web cookie precedence over a pasted Bearer header is tested in server.http.test.ts and gmail-provider.test.ts.)
+  if (hasBearerAuth(req)) return null;
+  const rawMobile = req.headers["x-nx-session"];
+  if (typeof rawMobile !== "string") return null;
+  const mobileToken = rawMobile.trim();
+  if (!mobileToken.startsWith("nxs_")) return null;
+  const digest = hash(mobileToken);
+  const row = db.prepare(
+    `SELECT u.id, u.email, u.verified, u.later_connect AS laterConnect, u.role AS role,
+            s.session_id AS sessionId, s.token_hash AS tokenHash, s.last_seen_at AS lastSeenAt
+     FROM sessions s
+     JOIN users u ON u.id=s.user_id
+     WHERE s.client_type='mobile'
+       AND ((s.token_hash=? AND s.expires_at>?) OR (s.grace_token_hash=? AND s.grace_expires_at>?))`,
+  ).get(digest, now, digest, now) as
+    | { id: string; email: string; verified: number; laterConnect: number; role: string; sessionId: string | null; tokenHash: string; lastSeenAt: number | null }
+    | undefined;
+  if (!row) return null;
+  if (row.lastSeenAt === null || now - row.lastSeenAt >= MOBILE_LAST_SEEN_THROTTLE_MS) {
+    db.prepare("UPDATE sessions SET last_seen_at=? WHERE token_hash=?").run(now, row.tokenHash);
+  }
+  let sessionId = row.sessionId ?? "";
+  if (!sessionId) {
+    sessionId = `sess_${randomBytes(12).toString("hex")}`;
+    db.prepare("UPDATE sessions SET session_id=? WHERE token_hash=?").run(sessionId, row.tokenHash);
+  }
+  return {
+    user: {
+      id: row.id,
+      email: row.email,
+      verified: !!row.verified,
+      laterConnect: !!row.laterConnect,
+      role: isMemberRole(row.role) ? row.role : "member",
+    },
+    clientType: "mobile",
+    sessionId,
+    tokenHash: row.tokenHash,
+  };
+}
+
+function currentUser(req: IncomingMessage): SessionUser | null {
+  return currentSessionContext(req)?.user ?? null;
+}
+
 function sessionCookieAttributes(maxAge: string): string {
   const secure = (process.env.NX_INBOX_COOKIE_SECURE ?? "").trim().toLowerCase() === "true";
   return `Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? "; Secure" : ""}`;
 }
 function setSession(res: ServerResponse, userId: string): void {
   const token = randomBytes(32).toString("base64url");
-  db!.prepare("INSERT INTO sessions (token_hash,user_id,expires_at) VALUES (?,?,?)").run(hash(token), userId, Date.now() + 30 * 86400000);
+  const sessionId = `sess_${randomBytes(12).toString("hex")}`;
+  const nowMs = Date.now();
+  db!.prepare(
+    "INSERT INTO sessions (token_hash,user_id,expires_at,client_type,session_id,platform,created_at,last_seen_at) VALUES (?,?,?,'web',?,'web',?,?)",
+  ).run(hash(token), userId, nowMs + MOBILE_SESSION_TTL_MS, sessionId, new Date(nowMs).toISOString(), nowMs);
   res.setHeader("set-cookie", `${cookieName}=${token}; ${sessionCookieAttributes("2592000")}`);
 }
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -720,8 +928,13 @@ export async function updateImapMailbox(
 export function startOAuthConnect(
   userId: string,
   provider: OAuthProviderName,
+  options?: { client?: "web" | "mobile"; codeChallenge?: string },
 ): MailboxOpResult<OAuthStartResult> {
   if (!db) return { ok: false, status: 503, error: "unavailable", message: "账号库不可用" };
+  const stateOptions = {
+    ...(options?.client ? { client: options.client } : {}),
+    ...(options?.codeChallenge ? { codeChallenge: options.codeChallenge } : {}),
+  };
   if (provider === "microsoft") {
     const config = graphOAuthConfig();
     if (!config) {
@@ -733,7 +946,7 @@ export function startOAuthConnect(
         details: { missing: microsoftOAuthMissing() },
       };
     }
-    const state = oauthStateStore.issue(userId, { provider: "microsoft", tenant: config.tenant });
+    const state = oauthStateStore.issue(userId, { provider: "microsoft", tenant: config.tenant, ...stateOptions });
     const authorizeUrl = `${graphEndpoints(config.tenant).authorizeBase}/authorize?${new URLSearchParams({
       client_id: config.clientId,
       response_type: "code",
@@ -755,7 +968,7 @@ export function startOAuthConnect(
         details: { missing: microsoftOAuthMissing() },
       };
     }
-    const state = oauthStateStore.issue(userId, { provider: "microsoft", tenant: "consumers" });
+    const state = oauthStateStore.issue(userId, { provider: "microsoft", tenant: "consumers", ...stateOptions });
     const authorizeUrl = `${graphEndpoints("consumers").authorizeBase}/authorize?${new URLSearchParams({
       client_id: config.clientId,
       response_type: "code",
@@ -778,7 +991,7 @@ export function startOAuthConnect(
         details: { missing },
       };
     }
-    const state = oauthStateStore.issue(userId, { provider: "google", tenant: "google" });
+    const state = oauthStateStore.issue(userId, { provider: "google", tenant: "google", ...stateOptions });
     const authorizeUrl = `${gmailEndpoints().authorize}?${new URLSearchParams({
       client_id: config.clientId,
       response_type: "code",
@@ -854,6 +1067,17 @@ function oauthRedirect(res: ServerResponse, outcome: string, provider?: string):
   const params = new URLSearchParams({ oauth: outcome });
   if (provider) params.set("provider", provider);
   res.writeHead(302, { location: `${publicBasePath()}/onboarding/connect?${params}` });
+  res.end();
+}
+
+function mobileOAuthRedirect(res: ServerResponse, outcome: string, provider: string, handoff?: string): void {
+  const params = new URLSearchParams({ oauth: outcome, provider });
+  if (handoff) params.set("handoff", handoff);
+  res.writeHead(302, {
+    location: `nxinbox://oauth-complete?${params}`,
+    "referrer-policy": "no-referrer",
+    "cache-control": "no-store",
+  });
   res.end();
 }
 
@@ -967,12 +1191,16 @@ function requestHeader(req: IncomingMessage, name: string): string {
   const value = req.headers[name];
   return String(Array.isArray(value) ? value[0] ?? "" : value ?? "").split(",")[0].trim();
 }
-function requestMcpUrl(req: IncomingMessage): string {
-  const forwarded = requestHeader(req, "x-forwarded-proto");
+function requestServerBaseUrl(req: IncomingMessage): string {
+  const forwarded = requestHeader(req, "x-forwarded-proto").toLowerCase();
   const proto = forwarded === "https" || forwarded === "http" ? forwarded : req.socket && (req.socket as { encrypted?: boolean }).encrypted ? "https" : "http";
   const host = requestHeader(req, "x-forwarded-host") || requestHeader(req, "host");
-  const path = `${publicBasePath()}/mcp`;
-  return host ? `${proto}://${host}${path}` : path;
+  const base = publicBasePath();
+  return host ? `${proto}://${host}${base}` : base || "/";
+}
+function requestMcpUrl(req: IncomingMessage): string {
+  const base = requestServerBaseUrl(req);
+  return base === "/" ? "/mcp" : `${base}/mcp`;
 }
 function bearerValue(req: IncomingMessage): string | null {
   const value = req.headers.authorization;
@@ -1225,9 +1453,10 @@ export function accountBearerIdentity(req: IncomingMessage): AccessIdentity | nu
 }
 
 export function accountProviders(req: IncomingMessage, fallback: ProviderRegistry, userId?: string, boundMailboxIds?: string[]): ProviderRegistry {
-  const resolvedUserId = userId ?? currentUser(req)?.id ?? (req.headers.cookie ? undefined : accountBearerIdentity(req)?.userId);
+  const hasSessionHeader = Boolean(req.headers.cookie || req.headers["x-nx-session"]);
+  const resolvedUserId = userId ?? currentUser(req)?.id ?? (hasSessionHeader ? undefined : accountBearerIdentity(req)?.userId);
   if (!resolvedUserId) return fallback;
-  const bound = boundMailboxIds ?? (userId || req.headers.cookie ? undefined : accountBearerIdentity(req)?.boundMailboxIds);
+  const bound = boundMailboxIds ?? (userId || hasSessionHeader ? undefined : accountBearerIdentity(req)?.boundMailboxIds);
   return providersForUser(resolvedUserId, fallback, bound);
 }
 
@@ -1567,6 +1796,119 @@ export function setMailboxGrant(
   return { ok: true };
 }
 
+function parseMobileDeviceInput(
+  input: Record<string, unknown>,
+): { ok: true; deviceName: string | null; platform: MobilePlatform } | { ok: false; message: string } {
+  let deviceName: string | null = null;
+  if (input.deviceName !== undefined && input.deviceName !== null) {
+    if (typeof input.deviceName !== "string") {
+      return { ok: false, message: "deviceName 必须是字符串" };
+    }
+    const trimmed = input.deviceName.trim();
+    if (trimmed.length > 64) {
+      return { ok: false, message: "设备名称不能超过 64 个字符" };
+    }
+    deviceName = trimmed || null;
+  }
+  let platform: MobilePlatform = "other";
+  if (input.platform !== undefined && input.platform !== null && input.platform !== "") {
+    if (typeof input.platform !== "string" || !MOBILE_PLATFORMS.has(input.platform as MobilePlatform)) {
+      return { ok: false, message: "platform 必须是 ios、android 或 other" };
+    }
+    platform = input.platform as MobilePlatform;
+  }
+  return { ok: true, deviceName, platform };
+}
+
+function createMobileSessionRow(
+  userId: string,
+  deviceName: string | null,
+  platform: MobilePlatform,
+): { sessionToken: string; sessionId: string; expiresAt: number } {
+  const sessionToken = `nxs_${randomBytes(32).toString("base64url")}`;
+  const sessionId = `sess_${randomBytes(12).toString("hex")}`;
+  const nowMs = Date.now();
+  const expiresAt = nowMs + MOBILE_SESSION_TTL_MS;
+  db!.prepare(
+    "INSERT INTO sessions (token_hash,user_id,expires_at,client_type,session_id,device_name,platform,created_at,last_seen_at) VALUES (?,?,?,'mobile',?,?,?,?,?)",
+  ).run(hash(sessionToken), userId, expiresAt, sessionId, deviceName, platform, new Date(nowMs).toISOString(), nowMs);
+  return { sessionToken, sessionId, expiresAt };
+}
+
+function listUserSessions(userId: string, currentTokenHash: string): MobileSessionInfo[] {
+  if (!db) return [];
+  const nowMs = Date.now();
+  const rows = db.prepare(
+    `SELECT token_hash AS tokenHash, session_id AS sessionId, client_type AS clientType,
+            device_name AS deviceName, platform, created_at AS createdAt,
+            last_seen_at AS lastSeenAt, expires_at AS expiresAt
+     FROM sessions
+     WHERE user_id=? AND expires_at>?
+     ORDER BY COALESCE(last_seen_at, 0) DESC, expires_at DESC`,
+  ).all(userId, nowMs) as Array<{
+    tokenHash: string;
+    sessionId: string | null;
+    clientType: string;
+    deviceName: string | null;
+    platform: string;
+    createdAt: string | null;
+    lastSeenAt: number | null;
+    expiresAt: number;
+  }>;
+  return rows.map((row) => {
+    let sessionId = row.sessionId ?? "";
+    if (!sessionId) {
+      sessionId = `sess_${randomBytes(12).toString("hex")}`;
+      db!.prepare("UPDATE sessions SET session_id=? WHERE token_hash=?").run(sessionId, row.tokenHash);
+    }
+    const clientType = row.clientType === "mobile" ? "mobile" : "web";
+    const platform: SessionPlatform =
+      row.platform === "ios" || row.platform === "android" || row.platform === "other" || row.platform === "web"
+        ? row.platform
+        : clientType === "mobile"
+          ? "other"
+          : "web";
+    return {
+      sessionId,
+      clientType,
+      deviceName: row.deviceName ?? null,
+      platform,
+      createdAt: row.createdAt ?? null,
+      lastSeenAt: row.lastSeenAt ?? null,
+      expiresAt: row.expiresAt,
+      current: row.tokenHash === currentTokenHash,
+    };
+  });
+}
+
+function requireHumanSessionContext(
+  req: IncomingMessage,
+  res: ServerResponse,
+  requiredClient?: "web" | "mobile",
+): SessionContext | null {
+  if (hasBearerAuth(req)) {
+    json(res, 403, { ok: false, error: "session_required", message: "仅允许登录会话访问" });
+    return null;
+  }
+  const ctx = currentSessionContext(req);
+  if (!ctx) {
+    json(res, 401, { ok: false, error: "unauthorized" });
+    return null;
+  }
+  if (requiredClient && ctx.clientType !== requiredClient) {
+    json(res, 403, { ok: false, error: "session_required", message: "当前会话类型无权执行此操作" });
+    return null;
+  }
+  return ctx;
+}
+
+function constantTimeChallengeMatch(codeVerifier: string, expectedChallenge: string): boolean {
+  if (!PKCE_CHALLENGE_RE.test(codeVerifier)) return false;
+  const computed = Buffer.from(createHash("sha256").update(codeVerifier).digest("base64url"), "utf8");
+  const expected = Buffer.from(expectedChallenge, "utf8");
+  return computed.length === expected.length && timingSafeEqual(computed, expected);
+}
+
 export async function accountRoutes(req: IncomingMessage, res: ServerResponse, providers: ProviderRegistry): Promise<boolean> {
   if (!req.url?.startsWith("/api/auth/") && !req.url?.startsWith("/api/account/")) return false;
   const path = new URL(req.url, "http://localhost").pathname;
@@ -1702,6 +2044,7 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
         db!.prepare("DELETE FROM user_api_tokens WHERE user_id=?").run(row.id);
         db!.prepare("UPDATE access_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL").run(revokedAt, row.id);
       }).immediate();
+      emitSessionRevoked({ userId: row.id, all: true });
       return json(res, 200, { ok: true }), true;
     }
     if (path === "/api/auth/logout" && req.method === "POST") {
@@ -1710,37 +2053,178 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
       res.setHeader("set-cookie", `${cookieName}=; ${sessionCookieAttributes("0")}`);
       return json(res, 200, { ok: true }), true;
     }
-    const user = currentUser(req);
-    if (!user) return json(res, 401, { error: "unauthorized" }), true;
-    if (path === "/api/account/connect" && req.method === "POST") {
-      const connected = await connectImapMailbox(user.id, await body(req));
-      if (!connected.ok) {
-        const restError = connected.error === "mailbox_exists" ? connected.error : connected.message;
-        return json(res, connected.status, { error: restError, message: connected.message, ...(connected.details ?? {}) }), true;
+    if (path === "/api/auth/mobile/login" && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`login:ip:${ip}`, 30, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
+      if (!db) return json(res, 503, { ok: false, error: "unavailable", message: "账号库不可用" }), true;
+      const input = await body(req);
+      const email = String(input.email ?? "").trim().toLowerCase();
+      const emailLimit = authRateLimiter.check(`login:email:${email}`, 12, 15 * 60 * 1000);
+      if (!emailLimit.allowed) return rateLimited(emailLimit.retryAfterSec);
+      const device = parseMobileDeviceInput(input);
+      if (!device.ok) return json(res, 400, { ok: false, error: "invalid_request", message: device.message }), true;
+      const row = db.prepare("SELECT id,email,password_hash,verified,role FROM users WHERE email=?").get(email) as
+        | { id: string; email: string; password_hash: string; verified: number; role: string }
+        | undefined;
+      if (!row || !(await verifyPassword(String(input.password ?? ""), row.password_hash))) {
+        return json(res, 401, { ok: false, error: "账号或密码不正确" }), true;
       }
-      return json(res, connected.status, connected.value), true;
+      if (!row.verified) return json(res, 401, { ok: false, error: "账号或密码不正确" }), true;
+      const session = createMobileSessionRow(row.id, device.deviceName, device.platform);
+      return json(res, 200, {
+        ok: true,
+        ...session,
+        user: {
+          id: row.id,
+          email: row.email,
+          role: isMemberRole(row.role) ? row.role : "member",
+        },
+      }), true;
     }
-    if (path === "/api/account/mailboxes" && req.method === "GET") {
-      const listed = listUserMailboxConnections(user.id);
-      if (!listed.ok) return json(res, listed.status, { error: listed.error, message: listed.message }), true;
-      return json(res, listed.status, { mailboxes: listed.value.mailboxes, oauth: listed.value.oauth }), true;
-    }
-    if (path === "/api/account/oauth/status" && req.method === "GET") {
-      return json(res, 200, oauthProviderStatus()), true;
-    }
-    const oauthStart = path.match(/^\/api\/account\/oauth\/(microsoft|outlook|google)\/start$/);
-    if (oauthStart && req.method === "GET") {
-      const started = startOAuthConnect(user.id, oauthStart[1] as OAuthProviderName);
-      if (!started.ok) {
-        return json(res, started.status, { error: started.error, ...(started.details ?? {}), message: started.message }), true;
+    if (path === "/api/auth/mobile/pair/exchange" && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`pair:ip:${ip}`, 15, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
+      if (!db) return json(res, 503, { ok: false, error: "unavailable", message: "账号库不可用" }), true;
+      const input = await body(req);
+      const code = typeof input.code === "string" ? input.code.trim() : "";
+      if (!code) return json(res, 400, { ok: false, error: "invalid_request", message: "缺少配对码" }), true;
+      const device = parseMobileDeviceInput(input);
+      if (!device.ok) return json(res, 400, { ok: false, error: "invalid_request", message: device.message }), true;
+      const nowMs = Date.now();
+      const codeDigest = hash(code);
+      const exchanged = db.transaction(() => {
+        const tokenRow = db!.prepare(
+          "SELECT user_id FROM one_time_tokens WHERE token_hash=? AND purpose='mobile_pair' AND expires_at>?",
+        ).get(codeDigest, nowMs) as { user_id: string } | undefined;
+        if (!tokenRow) {
+          return { ok: false as const, status: 401, error: "invalid_pair_code", message: "配对码无效或已过期" };
+        }
+        const deleted = db!.prepare(
+          "DELETE FROM one_time_tokens WHERE token_hash=? AND purpose='mobile_pair'",
+        ).run(codeDigest);
+        if (deleted.changes !== 1) {
+          return { ok: false as const, status: 401, error: "invalid_pair_code", message: "配对码无效或已过期" };
+        }
+        const userRow = db!.prepare("SELECT id, email, verified, role FROM users WHERE id=?").get(tokenRow.user_id) as
+          | { id: string; email: string; verified: number; role: string }
+          | undefined;
+        if (!userRow || (requireVerification && !userRow.verified)) {
+          return { ok: false as const, status: 401, error: "unauthorized", message: "账号不可用或未验证" };
+        }
+        const session = createMobileSessionRow(userRow.id, device.deviceName, device.platform);
+        return {
+          ok: true as const,
+          ...session,
+          user: {
+            id: userRow.id,
+            email: userRow.email,
+            role: isMemberRole(userRow.role) ? userRow.role : "member",
+          },
+        };
+      }).immediate();
+      if (!exchanged.ok) {
+        return json(res, exchanged.status, { ok: false, error: exchanged.error, message: exchanged.message }), true;
       }
-      return json(res, started.status, started.value), true;
+      return json(res, 200, exchanged), true;
+    }
+    if (path === "/api/auth/mobile/refresh" && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`mobile_refresh:ip:${ip}`, 30, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
+      const sessionCtx = requireHumanSessionContext(req, res, "mobile");
+      if (!sessionCtx) return true;
+      const newToken = `nxs_${randomBytes(32).toString("base64url")}`;
+      const nowMs = Date.now();
+      const expiresAt = nowMs + MOBILE_SESSION_TTL_MS;
+      const graceExpiresAt = nowMs + MOBILE_GRACE_MS;
+      const updated = db!.prepare(
+        `UPDATE sessions
+         SET token_hash=?, expires_at=?, grace_token_hash=?, grace_expires_at=?, last_seen_at=?
+         WHERE token_hash=? AND client_type='mobile'`,
+      ).run(hash(newToken), expiresAt, sessionCtx.tokenHash, graceExpiresAt, nowMs, sessionCtx.tokenHash);
+      if (updated.changes !== 1) return json(res, 401, { ok: false, error: "unauthorized" }), true;
+      return json(res, 200, { ok: true, sessionToken: newToken, sessionId: sessionCtx.sessionId, expiresAt }), true;
+    }
+    if (path === "/api/auth/mobile/pair" && req.method === "POST") {
+      const sessionCtx = requireHumanSessionContext(req, res, "web");
+      if (!sessionCtx) return true;
+      if (requireVerification && !sessionCtx.user.verified) {
+        return json(res, 401, { ok: false, error: "unauthorized" }), true;
+      }
+      const userLimit = authRateLimiter.check(`pair:user:${sessionCtx.user.id}`, 10, 15 * 60 * 1000);
+      if (!userLimit.allowed) return rateLimited(userLimit.retryAfterSec);
+      const code = randomBytes(32).toString("base64url");
+      const expiresAt = Date.now() + MOBILE_PAIR_TTL_MS;
+      db!.prepare("INSERT INTO one_time_tokens (token_hash,user_id,purpose,expires_at) VALUES (?,?,?,?)").run(
+        hash(code),
+        sessionCtx.user.id,
+        "mobile_pair",
+        expiresAt,
+      );
+      const serverBase = requestServerBaseUrl(req);
+      const uri = `nxinbox://pair?${new URLSearchParams({ server: serverBase, code })}`;
+      return json(res, 201, { ok: true, code, expiresAt, uri }), true;
+    }
+    if (path === "/api/auth/mobile/logout" && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`mobile_logout:ip:${ip}`, 30, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
+      const sessionCtx = requireHumanSessionContext(req, res, "mobile");
+      if (!sessionCtx) return true;
+      db!.prepare("DELETE FROM sessions WHERE token_hash=? AND client_type='mobile'").run(sessionCtx.tokenHash);
+      emitSessionRevoked({ userId: sessionCtx.user.id, sessionId: sessionCtx.sessionId, tokenHash: sessionCtx.tokenHash });
+      return json(res, 200, { ok: true }), true;
+    }
+    if (path === "/api/account/sessions" && req.method === "GET") {
+      const ipLimit = authRateLimiter.check(`sessions:ip:${ip}`, 60, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
+      const sessionCtx = requireHumanSessionContext(req, res);
+      if (!sessionCtx) return true;
+      return json(res, 200, { sessions: listUserSessions(sessionCtx.user.id, sessionCtx.tokenHash) }), true;
+    }
+    const revokeSessionMatch = path.match(/^\/api\/account\/sessions\/([^/]+)$/);
+    if (revokeSessionMatch && req.method === "DELETE") {
+      const ipLimit = authRateLimiter.check(`sessions:ip:${ip}`, 60, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
+      const sessionCtx = requireHumanSessionContext(req, res);
+      if (!sessionCtx) return true;
+      const targetSessionId = decodeURIComponent(revokeSessionMatch[1]);
+      const target = db!.prepare("SELECT token_hash FROM sessions WHERE session_id=? AND user_id=?").get(targetSessionId, sessionCtx.user.id) as
+        | { token_hash: string }
+        | undefined;
+      if (!target) return json(res, 404, { ok: false, error: "not_found", message: "会话不存在" }), true;
+      const deleted = db!.prepare("DELETE FROM sessions WHERE session_id=? AND user_id=?").run(targetSessionId, sessionCtx.user.id);
+      if (deleted.changes !== 1) return json(res, 404, { ok: false, error: "not_found", message: "会话不存在" }), true;
+      emitSessionRevoked({ userId: sessionCtx.user.id, sessionId: targetSessionId, tokenHash: target.token_hash });
+      return json(res, 200, { ok: true }), true;
     }
     if (path === "/api/account/oauth/microsoft/callback" && req.method === "GET") {
       const params = new URL(req.url ?? "", "http://localhost").searchParams;
       const code = params.get("code") ?? "";
       const state = params.get("state") ?? "";
-      const taken = oauthStateStore.take(state, user.id);
+      const peeked = oauthStateStore.peek(state);
+      if (peeked?.client === "mobile") {
+        const taken = oauthStateStore.takeByState(state);
+        if (!taken || taken.provider !== "microsoft" || !taken.codeChallenge) {
+          mobileOAuthRedirect(res, "state_invalid", "microsoft");
+          return true;
+        }
+        const providerLabel = taken.tenant === "consumers" ? "outlook" : "microsoft";
+        if (!code) {
+          mobileOAuthRedirect(res, "failed", providerLabel);
+          return true;
+        }
+        const handoff = oauthHandoffStore.issue({
+          userId: taken.userId,
+          provider: taken.provider,
+          tenant: taken.tenant,
+          authCode: code,
+          codeChallenge: taken.codeChallenge,
+        });
+        mobileOAuthRedirect(res, "handoff", providerLabel, handoff);
+        return true;
+      }
+      const webUser = currentUser(req);
+      if (!webUser) return json(res, 401, { error: "unauthorized" }), true;
+      const taken = oauthStateStore.take(state, webUser.id);
       if (!taken || taken.provider !== "microsoft") {
         oauthRedirect(res, "state_invalid", "microsoft");
         return true;
@@ -1762,7 +2246,7 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
         oauthRedirect(res, "failed", providerLabel);
         return true;
       }
-      saveOAuthConnection(user.id, "microsoft", address, exchange.refreshToken, exchange.scope, taken.tenant);
+      saveOAuthConnection(webUser.id, "microsoft", address, exchange.refreshToken, exchange.scope, taken.tenant);
       oauthRedirect(res, "connected", providerLabel);
       return true;
     }
@@ -1770,7 +2254,30 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
       const params = new URL(req.url ?? "", "http://localhost").searchParams;
       const code = params.get("code") ?? "";
       const state = params.get("state") ?? "";
-      const taken = oauthStateStore.take(state, user.id);
+      const peeked = oauthStateStore.peek(state);
+      if (peeked?.client === "mobile") {
+        const taken = oauthStateStore.takeByState(state);
+        if (!taken || taken.provider !== "google" || !taken.codeChallenge) {
+          mobileOAuthRedirect(res, "state_invalid", "google");
+          return true;
+        }
+        if (!code) {
+          mobileOAuthRedirect(res, "failed", "google");
+          return true;
+        }
+        const handoff = oauthHandoffStore.issue({
+          userId: taken.userId,
+          provider: taken.provider,
+          tenant: taken.tenant,
+          authCode: code,
+          codeChallenge: taken.codeChallenge,
+        });
+        mobileOAuthRedirect(res, "handoff", "google", handoff);
+        return true;
+      }
+      const webUser = currentUser(req);
+      if (!webUser) return json(res, 401, { error: "unauthorized" }), true;
+      const taken = oauthStateStore.take(state, webUser.id);
       if (!taken || taken.provider !== "google") {
         oauthRedirect(res, "state_invalid", "google");
         return true;
@@ -1791,9 +2298,116 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
         oauthRedirect(res, "failed", "google");
         return true;
       }
-      saveOAuthConnection(user.id, "google", address, exchange.refreshToken, exchange.scope, "google");
+      saveOAuthConnection(webUser.id, "google", address, exchange.refreshToken, exchange.scope, "google");
       oauthRedirect(res, "connected", "google");
       return true;
+    }
+    const oauthStart = path.match(/^\/api\/account\/oauth\/(microsoft|outlook|google)\/start$/);
+    if (oauthStart && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`oauth_start:ip:${ip}`, 30, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
+      const sessionCtx = requireHumanSessionContext(req, res);
+      if (!sessionCtx) return true;
+      const input = await body(req);
+      if (input.client !== "mobile") {
+        return json(res, 400, { ok: false, error: "invalid_request", message: "client 必须是 mobile" }), true;
+      }
+      const codeChallenge = typeof input.codeChallenge === "string" ? input.codeChallenge.trim() : "";
+      if (!PKCE_CHALLENGE_RE.test(codeChallenge)) {
+        return json(res, 400, { ok: false, error: "invalid_code_challenge", message: "codeChallenge 格式无效" }), true;
+      }
+      const started = startOAuthConnect(sessionCtx.user.id, oauthStart[1] as OAuthProviderName, {
+        client: "mobile",
+        codeChallenge,
+      });
+      if (!started.ok) {
+        return json(res, started.status, { error: started.error, ...(started.details ?? {}), message: started.message }), true;
+      }
+      return json(res, started.status, started.value), true;
+    }
+    const oauthComplete = path.match(/^\/api\/account\/oauth\/(microsoft|outlook|google)\/complete$/);
+    if (oauthComplete && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`oauth_complete:ip:${ip}`, 30, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
+      const sessionCtx = requireHumanSessionContext(req, res, "mobile");
+      if (!sessionCtx) return true;
+      const input = await body(req);
+      const handoffCode = typeof input.handoff === "string" ? input.handoff : "";
+      const codeVerifier = typeof input.codeVerifier === "string" ? input.codeVerifier : "";
+      const handoff = oauthHandoffStore.take(handoffCode);
+      if (!handoff) {
+        return json(res, 403, { ok: false, error: "oauth_handoff_invalid", message: "授权交接码无效或已过期" }), true;
+      }
+      if (handoff.userId !== sessionCtx.user.id) {
+        return json(res, 403, { ok: false, error: "oauth_handoff_forbidden", message: "授权交接码与当前用户不匹配" }), true;
+      }
+      const requestedProvider = oauthComplete[1] as OAuthProviderName;
+      const providerMatches =
+        requestedProvider === "google"
+          ? handoff.provider === "google"
+          : requestedProvider === "outlook"
+            ? handoff.provider === "microsoft" && handoff.tenant === "consumers"
+            : handoff.provider === "microsoft" && handoff.tenant !== "consumers";
+      if (!providerMatches) {
+        return json(res, 403, { ok: false, error: "oauth_provider_mismatch", message: "授权提供方不匹配" }), true;
+      }
+      if (!constantTimeChallengeMatch(codeVerifier, handoff.codeChallenge)) {
+        return json(res, 403, { ok: false, error: "pkce_mismatch", message: "PKCE 校验失败" }), true;
+      }
+      if (handoff.provider === "microsoft") {
+        const config = graphOAuthConfig();
+        if (!config) return json(res, 503, { error: "oauth_not_configured", message: "本站尚未配置 Microsoft 365 应用" }), true;
+        const exchange = await exchangeGraphToken(config, handoff.authCode, handoff.tenant);
+        if (!exchange) {
+          return json(res, 502, { ok: false, error: "oauth_exchange_failed", message: "Microsoft 授权交换失败" }), true;
+        }
+        const address = await graphProfileAddress(exchange.accessToken);
+        if (!address) {
+          return json(res, 502, { ok: false, error: "oauth_profile_failed", message: "无法获取 Microsoft 邮箱地址" }), true;
+        }
+        saveOAuthConnection(sessionCtx.user.id, "microsoft", address, exchange.refreshToken, exchange.scope, handoff.tenant);
+        const providerLabel = handoff.tenant === "consumers" ? "outlook" : "microsoft";
+        return json(res, 200, { ok: true, provider: providerLabel, address, status: "connected" }), true;
+      }
+      const config = googleOAuthConfig();
+      if (!config) {
+        return json(res, 503, { error: "oauth_not_configured", missing: googleOAuthMissing(), message: "本站尚未配置 Google OAuth 应用" }), true;
+      }
+      const exchange = await exchangeGoogleToken(config, handoff.authCode);
+      if (!exchange) {
+        return json(res, 502, { ok: false, error: "oauth_exchange_failed", message: "Google 授权交换失败" }), true;
+      }
+      const address = await googleProfileAddress(exchange.accessToken);
+      if (!address) {
+        return json(res, 502, { ok: false, error: "oauth_profile_failed", message: "无法获取 Google 邮箱地址" }), true;
+      }
+      saveOAuthConnection(sessionCtx.user.id, "google", address, exchange.refreshToken, exchange.scope, "google");
+      return json(res, 200, { ok: true, provider: "google", address, status: "connected" }), true;
+    }
+    const user = currentUser(req);
+    if (!user) return json(res, 401, { error: "unauthorized" }), true;
+    if (path === "/api/account/connect" && req.method === "POST") {
+      const connected = await connectImapMailbox(user.id, await body(req));
+      if (!connected.ok) {
+        const restError = connected.error === "mailbox_exists" ? connected.error : connected.message;
+        return json(res, connected.status, { error: restError, message: connected.message, ...(connected.details ?? {}) }), true;
+      }
+      return json(res, connected.status, connected.value), true;
+    }
+    if (path === "/api/account/mailboxes" && req.method === "GET") {
+      const listed = listUserMailboxConnections(user.id);
+      if (!listed.ok) return json(res, listed.status, { error: listed.error, message: listed.message }), true;
+      return json(res, listed.status, { mailboxes: listed.value.mailboxes, oauth: listed.value.oauth }), true;
+    }
+    if (path === "/api/account/oauth/status" && req.method === "GET") {
+      return json(res, 200, oauthProviderStatus()), true;
+    }
+    if (oauthStart && req.method === "GET") {
+      const started = startOAuthConnect(user.id, oauthStart[1] as OAuthProviderName);
+      if (!started.ok) {
+        return json(res, started.status, { error: started.error, ...(started.details ?? {}), message: started.message }), true;
+      }
+      return json(res, started.status, started.value), true;
     }
     const stateMatch = path.match(/^\/api\/account\/mailboxes\/([^/]+)\/state$/);
     if (stateMatch && req.method === "POST") {

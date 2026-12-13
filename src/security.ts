@@ -84,6 +84,30 @@ export function isCrossSiteMutation(req: IncomingMessage): boolean {
   const method = (req.method ?? "GET").toUpperCase();
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
   const headers = req.headers ?? {};
+  const rawMobileSession = headers["x-nx-session"];
+  const mobileSession = (
+    Array.isArray(rawMobileSession)
+      ? rawMobileSession.join(",")
+      : typeof rawMobileSession === "string"
+        ? rawMobileSession
+        : ""
+  ).trim();
+  const rawFetchSite = headers["sec-fetch-site"];
+  const fetchSite = (
+    Array.isArray(rawFetchSite)
+      ? rawFetchSite[0] ?? ""
+      : typeof rawFetchSite === "string"
+        ? rawFetchSite
+        : ""
+  )
+    .trim()
+    .toLowerCase();
+  const origin = typeof headers.origin === "string" ? headers.origin.trim() : "";
+
+  if (mobileSession && (fetchSite === "cross-site" || origin.length > 0)) {
+    return true;
+  }
+
   // Bearer-authenticated API calls are immune to cookie CSRF
   if (typeof headers.authorization === "string" && /^bearer\s+/i.test(headers.authorization.trim())) {
     return false;
@@ -92,12 +116,8 @@ export function isCrossSiteMutation(req: IncomingMessage): boolean {
   const cookie = headers.cookie ?? "";
   if (!cookie.includes("nx_inbox_session=")) return false;
 
-  const fetchSite = typeof headers["sec-fetch-site"] === "string"
-    ? headers["sec-fetch-site"].trim().toLowerCase()
-    : "";
   if (fetchSite === "cross-site") return true;
 
-  const origin = typeof headers.origin === "string" ? headers.origin.trim() : "";
   if (origin) {
     if (origin === "null") return true;
     try {
