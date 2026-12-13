@@ -35,7 +35,13 @@ export type AppIconName =
   | "eye"
   | "eye-off"
   | "key"
-  | "draft";
+  | "draft"
+  | "more"
+  | "copy"
+  | "download"
+  | "folder"
+  | "chevron-up"
+  | "chevron-right";
 
 interface AppIconProps {
   name: AppIconName;
@@ -286,6 +292,40 @@ export function AppIcon({ name, size = 20, color = "#0c1a1e", strokeWidth = 1.75
             <Path d="m9 15 2 2 4-4" {...common} />
           </>
         );
+      case "more":
+        return (
+          <>
+            <Circle cx="5" cy="12" r="1.5" {...common} />
+            <Circle cx="12" cy="12" r="1.5" {...common} />
+            <Circle cx="19" cy="12" r="1.5" {...common} />
+          </>
+        );
+      case "copy":
+        return (
+          <>
+            <Rect x="9" y="9" width="13" height="13" rx="2" {...common} />
+            <Path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" {...common} />
+          </>
+        );
+      case "download":
+        return (
+          <>
+            <Path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" {...common} />
+            <Polyline points="7 10 12 15 17 10" {...common} />
+            <Line x1="12" y1="15" x2="12" y2="3" {...common} />
+          </>
+        );
+      case "folder":
+        return (
+          <Path
+            d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
+            {...common}
+          />
+        );
+      case "chevron-up":
+        return <Polyline points="18 15 12 9 6 15" {...common} />;
+      case "chevron-right":
+        return <Polyline points="9 18 15 12 9 6" {...common} />;
       case "mail":
       default:
         return (

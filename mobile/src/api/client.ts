@@ -1,4 +1,5 @@
 import { Platform } from "react-native";
+import * as FileSystem from "expo-file-system";
 import type {
   DraftId,
   DraftSource,
@@ -151,6 +152,71 @@ export interface MailboxItem {
   folderRole?: FolderRole;
 }
 
+export interface AttachmentItem {
+  name: string;
+  contentType: string;
+  size: number;
+  index?: number;
+  downloadable?: boolean;
+  scan?: {
+    status: "clean" | "infected" | "unavailable" | string;
+    engine?: string;
+    signature?: string;
+  };
+}
+
+export interface SyncStatus {
+  state: "live" | "syncing" | "synced" | "error";
+  cachedCount: number;
+  windowDays: number;
+  lastSyncedAt: string | null;
+  backfillCompleted: boolean;
+  fromCache: boolean;
+}
+
+export interface AccountImapConnection {
+  id: string;
+  displayName: string;
+  address: string;
+  provider: string;
+  status: string;
+  enabled: boolean;
+  lastError?: string | null;
+  host?: string;
+  port?: number;
+  username?: string;
+  lastCheckedAt?: string | null;
+  smtpConfigured?: boolean;
+  smtpHost?: string | null;
+  smtpPort?: number | null;
+  smtpUsername?: string | null;
+}
+
+export interface AccountOAuthConnection {
+  id: string;
+  address: string;
+  provider: string;
+  status: string;
+  enabled: boolean;
+  tenant?: string;
+  lastError?: string | null;
+}
+
+export interface OAuthProviderCardStatus {
+  configured: boolean;
+  missing: string[];
+  tenant?: string;
+  redirectPath?: string;
+}
+
+export interface OAuthStatusResponse {
+  google: OAuthProviderCardStatus;
+  microsoft: OAuthProviderCardStatus;
+  outlookPersonal: OAuthProviderCardStatus;
+}
+
+export type OAuthProviderKey = "google" | "microsoft" | "outlook";
+
 export interface MessageSummary {
   id: string;
   mailboxId: MailboxId;
@@ -162,7 +228,7 @@ export interface MessageSummary {
   unread?: boolean;
   starred?: boolean;
   conversationId?: string;
-  attachments?: Array<{ name: string; contentType: string; size: number; scan?: { status: string } }>;
+  attachments?: AttachmentItem[];
 }
 
 export interface PresentedMessage extends MessageSummary {
@@ -529,6 +595,8 @@ export const mobileApi = {
     messages: MessageSummary[];
     nextCursor: string | null;
     matchScope: string;
+    mailboxErrors?: Array<{ mailboxId: string; message: string }>;
+    syncStatus?: SyncStatus;
   }> {
     const qs = new URLSearchParams();
     if (params.query) qs.set("query", params.query);
@@ -545,6 +613,8 @@ export const mobileApi = {
       messages: MessageSummary[];
       nextCursor: string | null;
       matchScope: string;
+      mailboxErrors?: Array<{ mailboxId: string; message: string }>;
+      syncStatus?: SyncStatus;
     }>(instanceId, `/api/mail/search${suffix}`);
     return data;
   },
@@ -675,9 +745,14 @@ export const mobileApi = {
       subject: string;
       text: string;
       replyToMessageId?: string;
+      attachments?: Array<{ name: string; contentType: string; contentBase64: string }>;
       idempotency_key?: string;
     },
   ): Promise<{ draftId: DraftId; status: DraftStatus; expiresAt: string; dryRun: boolean }> {
+    const headers: Record<string, string> = {};
+    if (body.idempotency_key) {
+      headers["Idempotency-Key"] = body.idempotency_key;
+    }
     const { data } = await authedRequest<{
       draftId: DraftId;
       status: DraftStatus;
@@ -685,7 +760,198 @@ export const mobileApi = {
       dryRun: boolean;
     }>(instanceId, "/api/mail/drafts", {
       method: "POST",
+      headers,
       body: JSON.stringify(body),
+    });
+    return data;
+  },
+
+  async downloadAttachmentToCache(
+    instanceId: InstanceId,
+    opts: { messageId: string; mailboxId: string; index: number; fileName: string },
+  ): Promise<{ uri: string; mimeType: string; filename: string }> {
+    const instance = await getInstance(instanceId);
+    if (!instance) {
+      throw new ApiError("未找到当前实例配置", { status: 401, code: "instance_missing" });
+    }
+    const token = await resolveValidSessionToken(instance);
+    const baseDir = FileSystem.cacheDirectory ?? FileSystem.documentDirectory;
+    if (!baseDir) {
+      throw new ApiError("设备缓存目录不可用", { status: 500, code: "cache_unavailable" });
+    }
+    const safeName =
+      opts.fileName.replace(/\\/g, "/").split("/").pop()?.replace(/[^a-zA-Z0-9._\u4e00-\u9fff-]/g, "_") ||
+      "attachment";
+    const destUri = `${baseDir}nx_att_${Date.now()}_${safeName}`;
+    const url = `${instance.baseUrl}/api/mail/messages/${encodeURIComponent(
+      opts.messageId,
+    )}/attachments/${opts.index}?mailboxId=${encodeURIComponent(opts.mailboxId)}`;
+
+    const res = await FileSystem.downloadAsync(url, destUri, {
+      headers: {
+        "x-nx-session": token,
+        accept: "*/*",
+      },
+    });
+
+    if (res.status === 401) {
+      await FileSystem.deleteAsync(destUri, { idempotent: true });
+      sessionExpiredListener?.(instance.id);
+      throw new ApiError("登录会话已过期，请重新登录", { status: 401, code: "unauthorized" });
+    }
+    if (res.status < 200 || res.status >= 300) {
+      let errMsg = `附件下载失败 (HTTP ${res.status})`;
+      let errCode = "download_failed";
+      try {
+        const raw = await FileSystem.readAsStringAsync(destUri);
+        const parsed = JSON.parse(raw) as { message?: string; error?: string };
+        if (parsed.message) errMsg = parsed.message;
+        if (parsed.error) errCode = parsed.error;
+      } catch {
+      }
+      await FileSystem.deleteAsync(destUri, { idempotent: true });
+      throw new ApiError(errMsg, { status: res.status, code: errCode });
+    }
+
+    const headerType =
+      res.headers["content-type"] ??
+      res.headers["Content-Type"] ??
+      res.mimeType ??
+      "application/octet-stream";
+
+    return {
+      uri: res.uri,
+      mimeType: headerType.split(";")[0]?.trim() || "application/octet-stream",
+      filename: safeName,
+    };
+  },
+
+  async downloadAttachmentBase64(
+    instanceId: InstanceId,
+    opts: { messageId: string; mailboxId: string; index: number; fileName: string },
+  ): Promise<{ contentBase64: string; mimeType: string }> {
+    const downloaded = await this.downloadAttachmentToCache(instanceId, opts);
+    try {
+      const contentBase64 = await FileSystem.readAsStringAsync(downloaded.uri, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+      return { contentBase64, mimeType: downloaded.mimeType };
+    } finally {
+      await FileSystem.deleteAsync(downloaded.uri, { idempotent: true }).catch(() => undefined);
+    }
+  },
+
+  async listAccountConnections(
+    instanceId: InstanceId,
+  ): Promise<{ mailboxes: AccountImapConnection[]; oauth: AccountOAuthConnection[] }> {
+    const { data } = await authedRequest<{
+      mailboxes: AccountImapConnection[];
+      oauth?: AccountOAuthConnection[];
+    }>(instanceId, "/api/account/mailboxes");
+    return {
+      mailboxes: data.mailboxes ?? [],
+      oauth: data.oauth ?? [],
+    };
+  },
+
+  async getOAuthStatus(instanceId: InstanceId): Promise<OAuthStatusResponse> {
+    const { data } = await authedRequest<OAuthStatusResponse>(
+      instanceId,
+      "/api/account/oauth/status",
+    );
+    return data;
+  },
+
+  async setConnectionEnabled(
+    instanceId: InstanceId,
+    connectionId: string,
+    enabled: boolean,
+  ): Promise<{ ok: boolean; enabled: boolean; status: string }> {
+    const { data } = await authedRequest<{ ok: boolean; enabled: boolean; status: string }>(
+      instanceId,
+      `/api/account/mailboxes/${encodeURIComponent(connectionId)}/state`,
+      {
+        method: "POST",
+        body: JSON.stringify({ enabled }),
+      },
+    );
+    return data;
+  },
+
+  async deleteConnection(instanceId: InstanceId, connectionId: string): Promise<{ ok: boolean }> {
+    const { data } = await authedRequest<{ ok: boolean }>(
+      instanceId,
+      `/api/account/mailboxes/${encodeURIComponent(connectionId)}`,
+      { method: "DELETE" },
+    );
+    return data;
+  },
+
+  async connectImapMailbox(
+    instanceId: InstanceId,
+    body: {
+      host: string;
+      port: number;
+      username: string;
+      address: string;
+      password: string;
+      smtp_host?: string;
+      smtp_port?: number | string;
+      smtp_username?: string;
+    },
+  ): Promise<{
+    ok: boolean;
+    mailboxId: string;
+    address: string;
+    status: string;
+    smtpConfigured?: boolean;
+    message?: string;
+  }> {
+    const { data } = await authedRequest<{
+      ok: boolean;
+      mailboxId: string;
+      address: string;
+      status: string;
+      smtpConfigured?: boolean;
+      message?: string;
+    }>(instanceId, "/api/account/connect", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    return data;
+  },
+
+  async startMobileOAuth(
+    instanceId: InstanceId,
+    provider: OAuthProviderKey,
+    codeChallenge: string,
+  ): Promise<{ ok: boolean; provider: string; authorizeUrl: string; tenant?: string }> {
+    const { data } = await authedRequest<{
+      ok: boolean;
+      provider: string;
+      authorizeUrl: string;
+      tenant?: string;
+    }>(instanceId, `/api/account/oauth/${provider}/start`, {
+      method: "POST",
+      body: JSON.stringify({ client: "mobile", codeChallenge }),
+    });
+    return data;
+  },
+
+  async completeMobileOAuth(
+    instanceId: InstanceId,
+    provider: OAuthProviderKey,
+    handoff: string,
+    codeVerifier: string,
+  ): Promise<{ ok: boolean; provider: string; address: string; status: string }> {
+    const { data } = await authedRequest<{
+      ok: boolean;
+      provider: string;
+      address: string;
+      status: string;
+    }>(instanceId, `/api/account/oauth/${provider}/complete`, {
+      method: "POST",
+      body: JSON.stringify({ handoff, codeVerifier }),
     });
     return data;
   },

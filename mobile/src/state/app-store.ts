@@ -22,6 +22,26 @@ import { draftGateReducer } from "./gate-machine";
 
 export type PushChannel = "relay" | "unifiedpush" | "foreground_sse";
 
+export interface ComposeForwardAttachmentRef {
+  index?: number;
+  name: string;
+  contentType: string;
+  size: number;
+  downloadable?: boolean;
+  scan?: { status: string; engine?: string; signature?: string };
+}
+
+export interface ComposeDraftHandoff {
+  mode: "reply" | "forward";
+  mailboxId: MailboxId;
+  replyToMessageId?: string;
+  sourceMessageId?: string;
+  to?: string[];
+  subject: string;
+  quoteText: string;
+  attachments?: ComposeForwardAttachmentRef[];
+}
+
 function hashInstanceKey(input: string): string {
   // Deterministic 64-bit FNV-1a double pass (zero node:crypto dependency on Hermes).
   let h1 = 0x811c9dc5;
@@ -63,6 +83,7 @@ interface AppStoreState {
   pushChannel: PushChannel;
   selectedConnectionId: string | null;
   selectedMailboxId: MailboxId | null;
+  composeHandoff: ComposeDraftHandoff | null;
   clockOffsetByInstance: Record<string, number>;
   sessionExpiredInstanceId: InstanceId | null;
 
@@ -76,6 +97,9 @@ interface AppStoreState {
   setPushChannel: (channel: PushChannel) => Promise<void>;
   setSelectedConnectionId: (connectionId: string | null) => void;
   setSelectedMailboxId: (mailboxId: MailboxId | null) => void;
+  selectMailboxFolder: (connectionId: string | null, mailboxId: MailboxId | null) => void;
+  setComposeHandoff: (handoff: ComposeDraftHandoff | null) => void;
+  consumeComposeHandoff: () => ComposeDraftHandoff | null;
   setClockOffset: (instanceId: InstanceId, offsetMs: number) => void;
   markSessionExpired: (instanceId: InstanceId) => void;
   clearSessionExpired: () => void;
@@ -91,6 +115,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   pushChannel: "relay",
   selectedConnectionId: null,
   selectedMailboxId: null,
+  composeHandoff: null,
   clockOffsetByInstance: {},
   sessionExpiredInstanceId: null,
 
@@ -165,6 +190,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       activeInstanceId: id,
       selectedConnectionId: null,
       selectedMailboxId: null,
+      composeHandoff: null,
       sessionExpiredInstanceId: null,
     });
     return record;
@@ -178,6 +204,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       activeInstanceId: instanceId,
       selectedConnectionId: null,
       selectedMailboxId: null,
+      composeHandoff: null,
       sessionExpiredInstanceId: null,
     });
   },
@@ -201,6 +228,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         activeInstanceId: nextActive,
         selectedConnectionId: null,
         selectedMailboxId: null,
+        composeHandoff: null,
         clockOffsetByInstance: nextOffsets,
         sessionExpiredInstanceId:
           state.sessionExpiredInstanceId === instanceId ? null : state.sessionExpiredInstanceId,
@@ -236,6 +264,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({ selectedMailboxId: mailboxId });
   },
 
+  selectMailboxFolder(connectionId, mailboxId) {
+    set({ selectedConnectionId: connectionId, selectedMailboxId: mailboxId });
+  },
+
+  setComposeHandoff(handoff) {
+    set({ composeHandoff: handoff });
+  },
+
+  consumeComposeHandoff() {
+    const current = get().composeHandoff;
+    if (current) {
+      set({ composeHandoff: null });
+    }
+    return current;
+  },
+
   setClockOffset(instanceId, offsetMs) {
     set((state) => ({
       clockOffsetByInstance: {
@@ -247,6 +291,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   markSessionExpired(instanceId) {
     set((state) => ({
+      composeHandoff: null,
       sessionExpiredInstanceId:
         state.activeInstanceId === instanceId ? instanceId : state.sessionExpiredInstanceId,
     }));

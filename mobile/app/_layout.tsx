@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from "react";
 import { AppState, type AppStateStatus, Platform } from "react-native";
 import { QueryClientProvider } from "@tanstack/react-query";
 import * as Linking from "expo-linking";
-import { Stack, useRouter } from "expo-router";
+import { Stack, usePathname, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -43,6 +43,7 @@ function parseDeepLink(rawUrl: string):
 function RootNavigator() {
   const palette = useTheme();
   const router = useRouter();
+  const pathname = usePathname();
   const hydrate = useAppStore((s) => s.hydrate);
   const hydrated = useAppStore((s) => s.hydrated);
   const activeInstanceId = useAppStore((s) => s.activeInstanceId);
@@ -51,6 +52,8 @@ function RootNavigator() {
 
   const backgroundAtRef = useRef<number | null>(null);
   const pendingDeepLinkRef = useRef<string | null>(null);
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
 
   useEffect(() => {
     void hydrate();
@@ -83,8 +86,9 @@ function RootNavigator() {
         const bgAt = backgroundAtRef.current;
         backgroundAtRef.current = null;
         if (bgAt !== null && Date.now() - bgAt > BACKGROUND_PURGE_THRESHOLD_MS) {
-          // Enforce privacy contract: purge draft snapshots and message bodies after >60s background.
+          // Enforce privacy contract: purge draft snapshots, compose handoff, and message bodies after >60s background.
           purgeSensitiveMemoryCaches();
+          useAppStore.getState().setComposeHandoff(null);
           void queryClient.invalidateQueries({ queryKey: ["gate-queue"] });
         }
       }
@@ -121,8 +125,8 @@ function RootNavigator() {
         return;
       }
       if (parsed.kind === "oauth") {
-        if (state.activeInstanceId) {
-          router.push("/(tabs)/settings");
+        if (state.activeInstanceId && pathnameRef.current !== "/mailboxes") {
+          router.push("/mailboxes");
         }
       }
     };
@@ -177,6 +181,30 @@ function RootNavigator() {
         <Stack.Screen name="(tabs)" />
         <Stack.Screen
           name="gate/[draftId]"
+          options={{
+            presentation: "card",
+          }}
+        />
+        <Stack.Screen
+          name="mail/[id]"
+          options={{
+            presentation: "card",
+          }}
+        />
+        <Stack.Screen
+          name="search"
+          options={{
+            presentation: "card",
+          }}
+        />
+        <Stack.Screen
+          name="compose"
+          options={{
+            presentation: "modal",
+          }}
+        />
+        <Stack.Screen
+          name="mailboxes"
           options={{
             presentation: "card",
           }}

@@ -232,6 +232,31 @@ export default function SettingsScreen() {
           ) : null}
         </View>
 
+        {/* Mailbox Connections Entry */}
+        <View style={[styles.card, { backgroundColor: palette.card, borderColor: palette.layoutBorder }]}>
+          <View style={styles.cardHeaderRow}>
+            <Text style={[styles.cardTitle, { color: palette.ink }]}>邮箱连接管理</Text>
+          </View>
+          <Text style={[styles.mutedHint, { color: palette.muted }]}>
+            绑定 IMAP / SMTP、Google / Microsoft 365 / Outlook.com 邮箱，或启停与吊销已有连接。
+          </Text>
+          {activeInstance ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => router.push("/mailboxes")}
+              style={[
+                styles.webConsoleBtn,
+                { backgroundColor: palette.accentSelected, borderColor: palette.accentBorder },
+              ]}
+            >
+              <Text style={[styles.webConsoleText, { color: palette.accentInk }]}>
+                管理邮箱连接
+              </Text>
+              <AppIcon name="chevrons-right" size={16} color={palette.accentInk} />
+            </Pressable>
+          ) : null}
+        </View>
+
         {/* Read-only send summary */}
         <View style={[styles.card, { backgroundColor: palette.card, borderColor: palette.layoutBorder }]}>
           <Text style={[styles.cardTitle, { color: palette.ink }]}>只读发送策略摘要</Text>
