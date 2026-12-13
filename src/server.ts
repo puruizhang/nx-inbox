@@ -45,10 +45,13 @@ import {
   accountProviders,
   accountRoutes,
   allowlistForConnection,
+  approvalRecipientsForMailbox,
   connectImapMailbox,
   connectionAddress,
   connectionIdForMailbox,
   connectionIdsAtLevel,
+  connectionOwner,
+  currentSessionContext,
   deleteMailboxConnection,
   initializeAccounts,
   isAdmin,
@@ -61,11 +64,14 @@ import {
   readDryRunOverride,
   readSendPolicy,
   registerMailboxChangeListener,
+  registerSessionRevokedListener,
+  registerSessionRotatedListener,
   saveSendPolicy,
   setMailboxConnectionEnabled,
   startOAuthConnect,
   updateImapMailbox,
   userEmail,
+  watchableConnectionsForUsers,
   watchableConnectionsForWebhooks,
   type OAuthProviderName,
 } from "./accounts.js";
@@ -98,8 +104,20 @@ import {
   type WebhookEventName,
 } from "./webhook.js";
 import { WebhookStore } from "./webhook-store.js";
-import { MailWatcher } from "./mail-watcher.js";
+import { MailWatcher, type MailWatcherDeps } from "./mail-watcher.js";
 import { MailCache } from "./mail-cache.js";
+import {
+  isMobilePushEventName,
+  isMobilePushTransport,
+  MOBILE_PUSH_EVENTS,
+  MobilePushDispatcher,
+  MobilePushStore,
+  parseQuietHours,
+  presentMobilePushSubscription,
+  type MobilePushDeliverOptions,
+  type MobilePushEventName,
+} from "./mobile-push.js";
+import { MobileEventHub } from "./mobile-events.js";
 import { reviewOutboundDraft } from "./llm-review.js";
 import { GMAIL_CONNECTION_FAILED } from "./gmail-provider.js";
 import { GRAPH_CONNECTION_FAILED } from "./graph-provider.js";
@@ -597,12 +615,27 @@ async function openConfiguredMailCache(now: () => Date): Promise<MailCache | nul
   }
 }
 
+async function openConfiguredMobilePushStore(): Promise<MobilePushStore | null> {
+  const authPath = process.env.NX_INBOX_AUTH_PATH;
+  const key = credentialsKeyFromEnv();
+  if (!authPath || key.length !== 32) return null;
+  try {
+    return await MobilePushStore.open(authPath, key);
+  } catch {
+    return null;
+  }
+}
+
 type AppContext = {
   now: () => Date;
   providers: ProviderRegistry;
   store: DraftStore | null;
   webhookStore: WebhookStore | null;
   webhookDeliverOptions?: DeliverOptions;
+  mobilePushStore: MobilePushStore | null;
+  mobilePushDispatcher: MobilePushDispatcher | null;
+  mobilePushDeliverOptions?: MobilePushDeliverOptions;
+  mobileEventHub: MobileEventHub | null;
   mailWatcher: MailWatcher | null;
   mailCache: MailCache | null;
   sendGuard: SendGuard | null;
@@ -1135,6 +1168,42 @@ async function prepareDraft(
     mailboxId: input.mailboxId,
     to: input.to,
   });
+  if (prepared.created === true) {
+    const at = ctx.now().toISOString();
+    if (source === "mcp" && identity.userId) {
+      ctx.mobileEventHub?.publish(identity.userId, "draft.prepared", {
+        resourceId: prepared.draftId,
+        mailboxId: input.mailboxId,
+        expiresAt: prepared.expiresAt,
+        at,
+      });
+      try {
+        await ctx.mobilePushDispatcher?.dispatchToUser(identity.userId, "draft.prepared", {
+          resourceId: prepared.draftId,
+          expiresAt: prepared.expiresAt,
+        });
+      } catch {
+      }
+    }
+    const recipients = approvalRecipientsForMailbox(input.mailboxId, identity.userId ?? "");
+    if (recipients.length > 0) {
+      for (const recipientId of recipients) {
+        ctx.mobileEventHub?.publish(recipientId, "approval.requested", {
+          resourceId: prepared.draftId,
+          mailboxId: input.mailboxId,
+          expiresAt: prepared.expiresAt,
+          at,
+        });
+      }
+      try {
+        await ctx.mobilePushDispatcher?.dispatchToUsers(recipients, "approval.requested", {
+          resourceId: prepared.draftId,
+          expiresAt: prepared.expiresAt,
+        });
+      } catch {
+      }
+    }
+  }
   return prepared;
 }
 
@@ -1227,6 +1296,12 @@ async function approvalItems(
       rejectReason: draft.rejectReason,
     };
   });
+}
+
+function truncatePreviewText(value: string, maxLength = 60): string {
+  const clean = value.replace(/[\r\n]+/g, " ").trim();
+  if (clean.length <= maxLength) return clean;
+  return `${clean.slice(0, maxLength - 1)}…`;
 }
 
 function parseInstant(value: string | null): string | null | "invalid" {
@@ -2137,6 +2212,259 @@ async function restInner(
       return true;
     }
     if (
+      parsed.pathname === "/api/mobile/push/subscription" ||
+      parsed.pathname === "/api/mobile/push/test" ||
+      parsed.pathname === "/api/mobile/notify-preview" ||
+      parsed.pathname === "/api/mobile/events"
+    ) {
+      if (hasBearerHeader) {
+        json(res, 403, { ok: false, error: "session_required", message: "仅允许登录会话访问" });
+        return true;
+      }
+      const sessionCtx = currentSessionContext(req);
+      if (!sessionIdentity?.userId || !sessionCtx) {
+        json(res, 401, { ok: false, error: "unauthorized", message: "请先登录" });
+        return true;
+      }
+      if (req.method === "GET" && parsed.pathname === "/api/mobile/events") {
+        if (!ctx.mobileEventHub) {
+          json(res, 503, { ok: false, error: "events_unavailable", message: "实时事件流暂不可用" });
+          return true;
+        }
+        ctx.mobileEventHub.attach(sessionIdentity.userId, req, res);
+        return true;
+      }
+      if (req.method === "GET" && parsed.pathname === "/api/mobile/notify-preview") {
+        const event = (parsed.searchParams.get("event") ?? "").trim();
+        const id = (parsed.searchParams.get("id") ?? "").trim();
+        const includeSubject = ["1", "true", "yes"].includes(
+          (parsed.searchParams.get("includeSubject") ?? "").toLowerCase(),
+        );
+        if (!id || !isMobilePushEventName(event)) {
+          json(res, 400, { ok: false, error: "invalid_request", message: "需要有效的 event 和 id" });
+          return true;
+        }
+        if (event === "mail.received") {
+          const mailboxIdParam = (parsed.searchParams.get("mailboxId") ?? "").trim();
+          const connId = connectionIdForMailbox(mailboxIdParam || id);
+          if (connId && !levelAllows(mailboxLevelFor(sessionIdentity.userId, connId), "read")) {
+            json(res, 404, { ok: false, error: "not_found", message: "邮件不存在" });
+            return true;
+          }
+          let summary =
+            ctx.mailCache?.getCachedMessageSummary(
+              sessionIdentity.userId,
+              id,
+              mailboxIdParam || undefined,
+            ) ?? null;
+          if (!summary && connId) {
+            const ownerId = connectionOwner(connId);
+            if (ownerId && ownerId !== sessionIdentity.userId) {
+              summary =
+                ctx.mailCache?.getCachedMessageSummary(
+                  ownerId,
+                  id,
+                  mailboxIdParam || undefined,
+                ) ?? null;
+            }
+          }
+          if (!summary) {
+            const provider = mailboxIdParam
+              ? requestProviders.findProviderForMailbox(mailboxIdParam)
+              : connId
+                ? requestProviders
+                    .listProviders()
+                    .find((candidate) => candidate.cacheConnectionId?.() === connId)
+                : requestProviders.findProviderForMailbox(id);
+            if (provider) {
+              try {
+                const summaries = await provider.search("", mailboxIdParam || undefined, {
+                  limit: 30,
+                  includeBody: false,
+                });
+                summary = summaries.find((item) => item.id === id) ?? null;
+              } catch {
+                summary = null;
+              }
+            }
+          }
+          if (summary) {
+            const summaryConn = connectionIdForMailbox(summary.mailboxId);
+            if (summaryConn && !levelAllows(mailboxLevelFor(sessionIdentity.userId, summaryConn), "read")) {
+              json(res, 404, { ok: false, error: "not_found", message: "邮件不存在" });
+              return true;
+            }
+          }
+          json(res, 200, {
+            event,
+            resourceId: id,
+            title: summary?.from ? `来自 ${summary.from} 的新邮件` : "收到新邮件",
+            subtitle: summary?.receivedAt ? `接收于 ${summary.receivedAt}` : "打开应用查看详情",
+            ...(includeSubject && summary?.subject
+              ? { subjectPreview: truncatePreviewText(summary.subject, 60) }
+              : {}),
+            expiresAt: null,
+          });
+          return true;
+        }
+        if (!ctx.store) throw new DraftStoreUnavailableError();
+        const viewed = viewDraft(ctx.store, sessionIdentity, id, ctx.now());
+        if (!viewed.draft) {
+          json(res, viewed.status, {
+            ok: false,
+            error: viewed.status === 403 ? "mailbox_forbidden" : "not_found",
+            message: viewed.status === 403 ? "你没有确认这只邮箱的权限" : "草稿不存在或已过期",
+          });
+          return true;
+        }
+        const title =
+          event === "draft.prepared"
+            ? "AI 已起草邮件"
+            : event === "approval.requested"
+              ? "有邮件待你确认发送"
+              : "待确认草稿即将过期";
+        const recipientLabel =
+          viewed.draft.to.length > 1
+            ? `发往 ${viewed.draft.to[0]} 等 ${viewed.draft.to.length} 人`
+            : `发往 ${viewed.draft.to[0] ?? ""}`;
+        json(res, 200, {
+          event,
+          resourceId: viewed.draft.id,
+          title,
+          subtitle: recipientLabel,
+          ...(includeSubject && viewed.draft.subject
+            ? { subjectPreview: truncatePreviewText(viewed.draft.subject, 60) }
+            : {}),
+          expiresAt: viewed.draft.expiresAt,
+        });
+        return true;
+      }
+      if (!ctx.mobilePushStore || !ctx.mobilePushDispatcher) {
+        json(res, 503, {
+          ok: false,
+          error: "push_store_unavailable",
+          message: "推送存储暂不可用，请检查 NX_INBOX_AUTH_PATH 与 32 字节加密密钥",
+        });
+        return true;
+      }
+      if (req.method === "PUT" && parsed.pathname === "/api/mobile/push/subscription") {
+        const input = await body(req);
+        if (!isMobilePushTransport(input.transport)) {
+          json(res, 400, {
+            ok: false,
+            error: "invalid_transport",
+            message: "transport 必须是 apns_relay、fcm_relay 或 unifiedpush",
+          });
+          return true;
+        }
+        const transport = input.transport;
+        const rawTarget =
+          typeof input.endpointOrToken === "string"
+            ? input.endpointOrToken
+            : transport === "unifiedpush" && typeof input.endpoint === "string"
+              ? input.endpoint
+              : transport !== "unifiedpush" && typeof input.token === "string"
+                ? input.token
+                : "";
+        const target = rawTarget.trim();
+        if (!target || target.length > 4096 || /[\r\n\0]/.test(target)) {
+          json(res, 400, {
+            ok: false,
+            error: "invalid_target",
+            message: "缺少有效的推送地址或设备令牌",
+          });
+          return true;
+        }
+        if (transport === "unifiedpush") {
+          try {
+            await assertSafeWebhookUrl(target, { lookup: ctx.mobilePushDeliverOptions?.lookup });
+          } catch (error) {
+            const err =
+              error instanceof WebhookUrlError
+                ? error
+                : new WebhookUrlError("invalid_url", "UnifiedPush 地址无效");
+            json(res, 400, { ok: false, error: err.code, message: err.message });
+            return true;
+          }
+        } else if (/\s/.test(target)) {
+          json(res, 400, {
+            ok: false,
+            error: "invalid_target",
+            message: "推送令牌不能包含空白字符",
+          });
+          return true;
+        }
+        let events: MobilePushEventName[];
+        if (input.events === undefined) {
+          events = [...MOBILE_PUSH_EVENTS];
+        } else {
+          if (!Array.isArray(input.events) || input.events.length === 0) {
+            json(res, 400, {
+              ok: false,
+              error: "invalid_events",
+              message: "请至少选择一个有效的推送事件",
+            });
+            return true;
+          }
+          const parsedEvents: MobilePushEventName[] = [];
+          for (const item of input.events) {
+            if (!isMobilePushEventName(item)) {
+              json(res, 400, {
+                ok: false,
+                error: "invalid_events",
+                message: "推送事件名称无效",
+              });
+              return true;
+            }
+            if (!parsedEvents.includes(item)) parsedEvents.push(item);
+          }
+          events = parsedEvents;
+        }
+        const quietHours = parseQuietHours(input.quietHours);
+        if (!quietHours.ok) {
+          json(res, 400, {
+            ok: false,
+            error: "invalid_quiet_hours",
+            message: quietHours.message,
+          });
+          return true;
+        }
+        const saved = ctx.mobilePushStore.upsert({
+          userId: sessionCtx.user.id,
+          sessionTokenHash: sessionCtx.tokenHash,
+          transport,
+          endpointOrToken: target,
+          events,
+          quietHours: quietHours.value,
+          now: ctx.now(),
+        });
+        ctx.mailWatcher?.syncWatchers();
+        json(res, 200, { ok: true, subscription: presentMobilePushSubscription(saved) });
+        return true;
+      }
+      if (req.method === "DELETE" && parsed.pathname === "/api/mobile/push/subscription") {
+        const deleted = ctx.mobilePushStore.deleteBySessionHash(sessionCtx.tokenHash);
+        if (deleted) ctx.mailWatcher?.syncWatchers();
+        json(res, 200, { ok: true, deleted });
+        return true;
+      }
+      if (req.method === "POST" && parsed.pathname === "/api/mobile/push/test") {
+        const sub = ctx.mobilePushStore.getBySessionHash(sessionCtx.tokenHash);
+        if (!sub) {
+          json(res, 404, {
+            ok: false,
+            error: "not_found",
+            message: "当前会话尚未注册推送订阅",
+          });
+          return true;
+        }
+        const result = await ctx.mobilePushDispatcher.sendTestPush(sub);
+        if (result.deleted) ctx.mailWatcher?.syncWatchers();
+        json(res, 200, result);
+        return true;
+      }
+    }
+    if (
       (req.method === "GET" || req.method === "POST") &&
       parsed.pathname === "/api/account/send-policy"
     ) {
@@ -2778,6 +3106,18 @@ export interface AppDeps {
   mailCache?: MailCache | null;
   auditSink?: AuditSink | null;
   smtpTransportFactory?: SmtpTransportFactory;
+  mobilePushStore?: MobilePushStore | null;
+  mobilePushFetch?: typeof fetch;
+  mobilePushDeliverOptions?: MobilePushDeliverOptions;
+  mobileEventHub?: MobileEventHub | null;
+  mailWatcherOptions?: {
+    enableImapIdle?: boolean;
+    imapFallbackIntervalMs?: number;
+    oauthPollIntervalMs?: number;
+    idleFactory?: MailWatcherDeps["idleFactory"];
+    onReady?: (watcher: MailWatcher) => void;
+  };
+  onExpiringScanReady?: (scanExpiring: () => Promise<number>) => void;
 }
 
 export async function createApp(deps: AppDeps = {}): Promise<Server> {
@@ -2795,23 +3135,93 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
     deps.webhookStore !== undefined ? deps.webhookStore : await openConfiguredWebhookStore();
   const mailCache =
     deps.mailCache !== undefined ? deps.mailCache : await openConfiguredMailCache(now);
+  const mobilePushStore =
+    deps.mobilePushStore !== undefined
+      ? deps.mobilePushStore
+      : await openConfiguredMobilePushStore();
+  const mobilePushDeliverOptions: MobilePushDeliverOptions = {
+    ...(deps.mobilePushDeliverOptions ?? {}),
+    ...(deps.mobilePushFetch ? { fetchImpl: deps.mobilePushFetch } : {}),
+  };
+  const mobileEventHub =
+    deps.mobileEventHub !== undefined
+      ? deps.mobileEventHub
+      : new MobileEventHub({ now });
+  const mobilePushDispatcher = mobilePushStore
+    ? new MobilePushDispatcher({
+        store: mobilePushStore,
+        now,
+        deliverOptions: mobilePushDeliverOptions,
+      })
+    : null;
   const mailWatcher =
     webhookStore && deps.enableMailWatcher
       ? new MailWatcher({
           store: webhookStore,
-          loadTargets: () =>
-            watchableConnectionsForWebhooks(webhookStore.listUsersWithActiveMailReceived()),
+          loadTargets: () => {
+            const hooksByUser = webhookStore.listUsersWithActiveMailReceived();
+            const pushUsers = new Set(mobilePushStore?.listUsersWithEvent("mail.received") ?? []);
+            const unionUsers = new Set([...hooksByUser.keys(), ...pushUsers]);
+            return watchableConnectionsForUsers(unionUsers, {
+              webhooksByUser: hooksByUser,
+              pushUserIds: pushUsers,
+            });
+          },
           deliverOptions: deps.webhookDeliverOptions,
-          onNewMail: (conn) => mailCache?.notifyNewMail(conn.userId, conn.connectionId, conn.provider),
+          enableImapIdle: deps.mailWatcherOptions?.enableImapIdle,
+          imapFallbackIntervalMs: deps.mailWatcherOptions?.imapFallbackIntervalMs,
+          oauthPollIntervalMs: deps.mailWatcherOptions?.oauthPollIntervalMs,
+          idleFactory: deps.mailWatcherOptions?.idleFactory,
+          onNewMail: async (conn, newMessages) => {
+            mailCache?.notifyNewMail(conn.userId, conn.connectionId, conn.provider);
+            const subscribers = conn.pushUserIds ?? [];
+            if (!subscribers.length) return;
+            const activePushSubscribers = new Set(
+              mobilePushStore?.listUsersWithEvent("mail.received") ?? [],
+            );
+            const targetUsers = subscribers.filter((uid) => activePushSubscribers.has(uid));
+            if (!targetUsers.length) return;
+            let deletedAny = false;
+            for (const msg of newMessages) {
+              const at = now().toISOString();
+              for (const uid of targetUsers) {
+                mobileEventHub?.publish(uid, "mail.received", {
+                  resourceId: msg.id,
+                  mailboxId: msg.mailboxId,
+                  at,
+                });
+              }
+              if (mobilePushDispatcher) {
+                const results = await mobilePushDispatcher.dispatchToUsers(
+                  targetUsers,
+                  "mail.received",
+                  { resourceId: msg.id },
+                );
+                if (results.some((r) => r.deleted)) {
+                  deletedAny = true;
+                }
+              }
+            }
+            if (deletedAny) {
+              queueMicrotask(() => mailWatcher?.syncWatchers());
+            }
+          },
           now,
         })
       : null;
+  if (mailWatcher) {
+    deps.mailWatcherOptions?.onReady?.(mailWatcher);
+  }
   const ctx: AppContext = {
     now,
     providers,
     store,
     webhookStore,
     webhookDeliverOptions: deps.webhookDeliverOptions,
+    mobilePushStore,
+    mobilePushDispatcher,
+    mobilePushDeliverOptions,
+    mobileEventHub,
     mailWatcher,
     mailCache,
     sendGuard: store
@@ -2829,6 +3239,7 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
     audit: (record) => auditBackend.sink?.(record),
   };
   const unsubscribeMailboxChanges = registerMailboxChangeListener((event) => {
+    mailWatcher?.syncWatchers();
     if (!mailCache) return;
     mailCache.invalidateConnection(event.connectionId);
     if ((event.action === "connected" || event.action === "enabled") && event.status === "connected") {
@@ -2836,17 +3247,81 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
       if (provider) mailCache.warmConnection(event.userId, event.connectionId, provider);
     }
   });
+  const unsubscribeSessionRevoked = registerSessionRevokedListener((event) => {
+    if (!mobilePushStore) return;
+    const removed = event.all
+      ? mobilePushStore.deleteByUser(event.userId) > 0
+      : event.tokenHash
+        ? mobilePushStore.deleteBySessionHash(event.tokenHash)
+        : false;
+    if (removed) {
+      mailWatcher?.syncWatchers();
+    }
+  });
+  const unsubscribeSessionRotated = registerSessionRotatedListener((event) => {
+    mobilePushStore?.rotateSessionHash(event.oldTokenHash, event.newTokenHash);
+  });
+  const scanExpiringDrafts = async (): Promise<number> => {
+    if (!store) return 0;
+    const expiring = store.claimExpiringDrafts(now(), 5 * 60 * 1000);
+    if (!expiring.length) return 0;
+    const at = now().toISOString();
+    for (const draft of expiring) {
+      const recipients = new Set<string>(
+        approvalRecipientsForMailbox(draft.mailboxId, ""),
+      );
+      if (draft.owner) recipients.add(draft.owner);
+      const userIds = [...recipients];
+      for (const uid of userIds) {
+        mobileEventHub?.publish(uid, "draft.expiring", {
+          resourceId: draft.id,
+          mailboxId: draft.mailboxId,
+          expiresAt: draft.expiresAt,
+          at,
+        });
+      }
+      if (mobilePushDispatcher) {
+        try {
+          await mobilePushDispatcher.dispatchToUsers(userIds, "draft.expiring", {
+            resourceId: draft.id,
+            expiresAt: draft.expiresAt,
+          });
+        } catch {
+        }
+      }
+    }
+    return expiring.length;
+  };
+  deps.onExpiringScanReady?.(scanExpiringDrafts);
+  const expiringTimer = store
+    ? setInterval(() => {
+        void scanExpiringDrafts().catch(() => undefined);
+      }, 60_000)
+    : null;
+  expiringTimer?.unref?.();
   mailWatcher?.start();
   const server = createServer((req, res) => {
     void handleRequest(req, res, ctx).catch((error: unknown) => {
       handleRequestError(error, res);
     });
   });
+  const originalClose = server.close.bind(server);
+  server.close = ((cb?: (err?: Error) => void) => {
+    mobileEventHub?.closeAll();
+    return originalClose(cb);
+  }) as Server["close"];
   server.on("close", () => {
     unsubscribeMailboxChanges();
+    unsubscribeSessionRevoked();
+    unsubscribeSessionRotated();
+    if (expiringTimer) clearInterval(expiringTimer);
     mailWatcher?.stop();
+    mobileEventHub?.closeAll();
     if (deps.mailCache === undefined) {
       mailCache?.close();
+    }
+    if (deps.mobilePushStore === undefined) {
+      mobilePushStore?.close();
     }
   });
   return server;

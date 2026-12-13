@@ -15,6 +15,8 @@ export type WatchableConnection = {
   provider: Provider;
   imapConfig?: ImapConfig;
   webhooks: WebhookTarget[];
+  hasMobilePush?: boolean;
+  pushUserIds?: string[];
 };
 
 export type IdleHandle = {
@@ -30,7 +32,7 @@ export type MailWatcherDeps = {
   oauthPollIntervalMs?: number;
   enableImapIdle?: boolean;
   idleFactory?: (conn: WatchableConnection, onExists: () => void) => IdleHandle;
-  onNewMail?: (conn: WatchableConnection) => void;
+  onNewMail?: (conn: WatchableConnection, messages: MessageSummary[]) => void | Promise<void>;
   now?: () => Date;
 };
 
@@ -186,7 +188,7 @@ export class MailWatcher {
     }
     const nextIds = new Set<string>();
     for (const conn of active) {
-      if (!conn.webhooks.length) continue;
+      if (!conn.webhooks.length && !conn.hasMobilePush && !conn.pushUserIds?.length) continue;
       nextIds.add(conn.connectionId);
       const isNew = !this.targetsById.has(conn.connectionId);
       this.targetsById.set(conn.connectionId, conn);
@@ -228,7 +230,9 @@ export class MailWatcher {
 
   async reconcileConnection(connectionId: string): Promise<{ delivered: number; seeded: boolean }> {
     const conn = this.targetsById.get(connectionId) ?? this.deps.loadTargets().find((c) => c.connectionId === connectionId);
-    if (!conn || !conn.webhooks.length) return { delivered: 0, seeded: false };
+    if (!conn || (!conn.webhooks.length && !conn.hasMobilePush && !conn.pushUserIds?.length)) {
+      return { delivered: 0, seeded: false };
+    }
 
     const active = this.inFlight.get(connectionId);
     if (active) {
@@ -252,7 +256,9 @@ export class MailWatcher {
 
   private async executeReconcile(connectionId: string): Promise<{ delivered: number; seeded: boolean }> {
     const conn = this.targetsById.get(connectionId) ?? this.deps.loadTargets().find((c) => c.connectionId === connectionId);
-    if (!conn || !conn.webhooks.length) return { delivered: 0, seeded: false };
+    if (!conn || (!conn.webhooks.length && !conn.hasMobilePush && !conn.pushUserIds?.length)) {
+      return { delivered: 0, seeded: false };
+    }
     let totalDelivered = 0;
     let wasSeeded = false;
 
@@ -267,12 +273,16 @@ export class MailWatcher {
         return { delivered: 0, seeded: true };
       }
       if (!newIds.length) return { delivered: 0, seeded: false };
-      this.deps.onNewMail?.(conn);
 
       const newSet = new Set(newIds);
       const toDeliver = summaries
         .filter((m) => newSet.has(m.id))
         .sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt));
+
+      try {
+        await this.deps.onNewMail?.(conn, toDeliver);
+      } catch {
+      }
 
       const needsFullRead = conn.webhooks.some((w) => w.includeText);
       for (const summary of toDeliver) {

@@ -283,6 +283,31 @@ function emitSessionRevoked(event: SessionRevokedEvent): void {
   }
 }
 
+export type SessionRotatedEvent = {
+  userId: string;
+  sessionId: string;
+  oldTokenHash: string;
+  newTokenHash: string;
+};
+type SessionRotatedListener = (event: SessionRotatedEvent) => void;
+const sessionRotatedListeners = new Set<SessionRotatedListener>();
+
+export function registerSessionRotatedListener(listener: SessionRotatedListener): () => void {
+  sessionRotatedListeners.add(listener);
+  return () => {
+    sessionRotatedListeners.delete(listener);
+  };
+}
+
+function emitSessionRotated(event: SessionRotatedEvent): void {
+  for (const listener of sessionRotatedListeners) {
+    try {
+      listener(event);
+    } catch {
+    }
+  }
+}
+
 export const oauthStateStore = new OAuthStateStore();
 
 export type MailboxChangeEvent = {
@@ -1305,100 +1330,165 @@ export function providerForUserConnection(userId: string, connectionId: string):
   return registry.listProviders().find((provider) => provider.cacheConnectionId?.() === connectionId) ?? null;
 }
 
-export function watchableConnectionsForWebhooks(
-  byUser: Map<string, WebhookTarget[]>,
+export function watchableConnectionsForUsers(
+  userIds: Iterable<string>,
+  options: {
+    webhooksByUser?: Map<string, WebhookTarget[]>;
+    pushUserIds?: ReadonlySet<string>;
+  } = {},
 ): WatchableConnection[] {
   if (!db || readCredentialsKey().length !== 32) return [];
+  const uniqueUsers = [...new Set([...userIds].filter(Boolean))];
+  if (uniqueUsers.length === 0) return [];
+  const hasExplicitModes =
+    options.webhooksByUser !== undefined || options.pushUserIds !== undefined;
+  const webhooksByUser = options.webhooksByUser ?? new Map<string, WebhookTarget[]>();
+  const pushUsers =
+    options.pushUserIds ?? (hasExplicitModes ? new Set<string>() : new Set(uniqueUsers));
+
   const microsoft = graphOAuthConfig();
   const google = googleOAuthConfig();
-  const results: WatchableConnection[] = [];
-  for (const [userId, userHooks] of byUser.entries()) {
-    if (!userHooks.length) continue;
-    for (const row of accessibleImapRows(userId)) {
-      const matched = userHooks.filter(
-        (hook) => hook.mailboxIds.length === 0 || hook.mailboxIds.includes(row.id),
-      );
-      if (!matched.length) continue;
-      let pass: string;
-      try {
-        pass = decryptSecret(row.secret);
-      } catch {
-        continue;
+  const byConnection = new Map<string, WatchableConnection>();
+  const pushSets = new Map<string, Set<string>>();
+
+  const addOrMerge = (
+    connId: string,
+    userId: string,
+    userHooks: WebhookTarget[],
+    isPushUser: boolean,
+    build: () => WatchableConnection | null,
+  ) => {
+    const matched = userHooks.filter(
+      (hook) => hook.mailboxIds.length === 0 || hook.mailboxIds.includes(connId),
+    );
+    if (!matched.length && !isPushUser) return;
+    const existing = byConnection.get(connId);
+    if (existing) {
+      if (connectionOwner(connId) === userId) {
+        existing.userId = userId;
       }
-      const imapConfig: ImapConfig = {
-        host: row.host,
-        port: row.port,
-        user: row.username,
-        pass,
-        idPrefix: row.id,
-        address: row.address,
-        smtpHost: row.smtp_host || undefined,
-        smtpPort: row.smtp_port ?? undefined,
-        smtpUser: row.smtp_username || undefined,
-      };
-      results.push({
-        connectionId: row.id,
-        userId,
-        kind: "imap",
-        address: row.address,
-        provider: new ImapSmtpProvider(imapConfig),
-        imapConfig,
-        webhooks: matched,
-      });
+      for (const hook of matched) {
+        if (!existing.webhooks.some((w) => w.id === hook.id)) {
+          existing.webhooks.push(hook);
+        }
+      }
+      if (isPushUser) {
+        existing.hasMobilePush = true;
+        pushSets.get(connId)!.add(userId);
+      }
+      return;
     }
-    for (const row of accessibleOauthRows(userId)) {
-      const matched = userHooks.filter(
-        (hook) => hook.mailboxIds.length === 0 || hook.mailboxIds.includes(row.id),
-      );
-      if (!matched.length) continue;
-      let refreshToken: string;
-      try {
-        refreshToken = decryptSecret(row.refresh_token_cipher);
-      } catch {
-        continue;
-      }
-      if (row.provider === "google") {
-        if (!google) continue;
-        results.push({
+    const created = build();
+    if (!created) return;
+    created.webhooks = [...matched];
+    if (isPushUser) {
+      created.hasMobilePush = true;
+      pushSets.set(connId, new Set([userId]));
+    } else {
+      pushSets.set(connId, new Set());
+    }
+    byConnection.set(connId, created);
+  };
+
+  for (const userId of uniqueUsers) {
+    const userHooks = webhooksByUser.get(userId) ?? [];
+    const isPushUser = pushUsers.has(userId);
+    if (!userHooks.length && !isPushUser) continue;
+
+    for (const row of accessibleImapRows(userId)) {
+      addOrMerge(row.id, userId, userHooks, isPushUser, () => {
+        let pass: string;
+        try {
+          pass = decryptSecret(row.secret);
+        } catch {
+          return null;
+        }
+        const imapConfig: ImapConfig = {
+          host: row.host,
+          port: row.port,
+          user: row.username,
+          pass,
+          idPrefix: row.id,
+          address: row.address,
+          smtpHost: row.smtp_host || undefined,
+          smtpPort: row.smtp_port ?? undefined,
+          smtpUser: row.smtp_username || undefined,
+        };
+        return {
           connectionId: row.id,
           userId,
-          kind: "gmail",
+          kind: "imap",
           address: row.address,
-          provider: new GmailApiProvider({
+          provider: new ImapSmtpProvider(imapConfig),
+          imapConfig,
+          webhooks: [],
+        };
+      });
+    }
+
+    for (const row of accessibleOauthRows(userId)) {
+      addOrMerge(row.id, userId, userHooks, isPushUser, () => {
+        let refreshToken: string;
+        try {
+          refreshToken = decryptSecret(row.refresh_token_cipher);
+        } catch {
+          return null;
+        }
+        if (row.provider === "google") {
+          if (!google) return null;
+          return {
+            connectionId: row.id,
+            userId,
+            kind: "gmail",
+            address: row.address,
+            provider: new GmailApiProvider({
+              connectionId: row.id,
+              address: row.address,
+              refreshToken,
+              clientId: google.clientId,
+              clientSecret: google.clientSecret,
+              onRefreshTokenRotated: (token) => updateOAuthRefreshToken(row.id, token),
+              onAuthorizationLost: (message) => markOAuthNeedsReauth(row.id, message),
+            }),
+            webhooks: [],
+          };
+        }
+        if (!microsoft) return null;
+        const tenant = row.tenant?.trim() || "organizations";
+        return {
+          connectionId: row.id,
+          userId,
+          kind: "outlook",
+          address: row.address,
+          provider: new GraphProvider({
             connectionId: row.id,
             address: row.address,
             refreshToken,
-            clientId: google.clientId,
-            clientSecret: google.clientSecret,
+            clientId: microsoft.clientId,
+            clientSecret: microsoft.clientSecret,
+            endpoints: graphEndpoints(tenant),
             onRefreshTokenRotated: (token) => updateOAuthRefreshToken(row.id, token),
             onAuthorizationLost: (message) => markOAuthNeedsReauth(row.id, message),
           }),
-          webhooks: matched,
-        });
-        continue;
-      }
-      if (!microsoft) continue;
-      const tenant = row.tenant?.trim() || "organizations";
-      results.push({
-        connectionId: row.id,
-        userId,
-        kind: "outlook",
-        address: row.address,
-        provider: new GraphProvider({
-          connectionId: row.id,
-          address: row.address,
-          refreshToken,
-          clientId: microsoft.clientId,
-          clientSecret: microsoft.clientSecret,
-          endpoints: graphEndpoints(tenant),
-          onRefreshTokenRotated: (token) => updateOAuthRefreshToken(row.id, token),
-          onAuthorizationLost: (message) => markOAuthNeedsReauth(row.id, message),
-        }),
-        webhooks: matched,
+          webhooks: [],
+        };
       });
     }
   }
-  return results;
+
+  return [...byConnection.values()].map((conn) => {
+    const users = [...(pushSets.get(conn.connectionId) ?? [])];
+    return users.length ? { ...conn, pushUserIds: users } : conn;
+  });
+}
+
+export function watchableConnectionsForWebhooks(
+  byUser: Map<string, WebhookTarget[]>,
+): WatchableConnection[] {
+  return watchableConnectionsForUsers(byUser.keys(), {
+    webhooksByUser: byUser,
+    pushUserIds: new Set(),
+  });
 }
 function loadOrIssueAccessToken(userId: string): string {
   if (readCredentialsKey().length !== 32) throw new Error("access token is unavailable until NX_INBOX_CREDENTIALS_KEY is configured");
@@ -1473,12 +1563,29 @@ function listConnections(): ConnectionRecord[] {
   return [...imap, ...oauth];
 }
 
-function connectionOwner(connectionId: string): string | null {
+export function connectionOwner(connectionId: string): string | null {
   if (!db) return null;
   const imap = db.prepare("SELECT user_id FROM user_mailboxes WHERE id=?").get(connectionId) as { user_id: string } | undefined;
   if (imap) return imap.user_id;
   const oauth = db.prepare("SELECT user_id FROM user_oauth_connections WHERE id=?").get(connectionId) as { user_id: string } | undefined;
   return oauth?.user_id ?? null;
+}
+
+export function approvalRecipientsForMailbox(mailboxId: string, excludeUserId = ""): string[] {
+  if (!db || !mailboxId) return [];
+  const connectionId = connectionIdForMailbox(mailboxId);
+  if (!connectionId) return [];
+  const recipients = new Set<string>();
+  const ownerId = connectionOwner(connectionId);
+  if (ownerId) recipients.add(ownerId);
+  const granters = db
+    .prepare("SELECT user_id FROM mailbox_grants WHERE mailbox_id=? AND level='confirm'")
+    .all(connectionId) as Array<{ user_id: string }>;
+  for (const row of granters) {
+    if (row.user_id) recipients.add(row.user_id);
+  }
+  if (excludeUserId) recipients.delete(excludeUserId);
+  return [...recipients];
 }
 
 export function connectionIdForMailbox(mailboxId: string): string | null {
@@ -2049,7 +2156,20 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
     }
     if (path === "/api/auth/logout" && req.method === "POST") {
       const token = parseCookies(req)[cookieName];
-      if (token) db?.prepare("DELETE FROM sessions WHERE token_hash=?").run(hash(token));
+      if (token) {
+        const tokenHash = hash(token);
+        const existing = db?.prepare("SELECT user_id, session_id FROM sessions WHERE token_hash=?").get(tokenHash) as
+          | { user_id: string; session_id: string | null }
+          | undefined;
+        db?.prepare("DELETE FROM sessions WHERE token_hash=?").run(tokenHash);
+        if (existing) {
+          emitSessionRevoked({
+            userId: existing.user_id,
+            ...(existing.session_id ? { sessionId: existing.session_id } : {}),
+            tokenHash,
+          });
+        }
+      }
       res.setHeader("set-cookie", `${cookieName}=; ${sessionCookieAttributes("0")}`);
       return json(res, 200, { ok: true }), true;
     }
@@ -2136,12 +2256,19 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
       const nowMs = Date.now();
       const expiresAt = nowMs + MOBILE_SESSION_TTL_MS;
       const graceExpiresAt = nowMs + MOBILE_GRACE_MS;
+      const nextTokenHash = hash(newToken);
       const updated = db!.prepare(
         `UPDATE sessions
          SET token_hash=?, expires_at=?, grace_token_hash=?, grace_expires_at=?, last_seen_at=?
          WHERE token_hash=? AND client_type='mobile'`,
-      ).run(hash(newToken), expiresAt, sessionCtx.tokenHash, graceExpiresAt, nowMs, sessionCtx.tokenHash);
+      ).run(nextTokenHash, expiresAt, sessionCtx.tokenHash, graceExpiresAt, nowMs, sessionCtx.tokenHash);
       if (updated.changes !== 1) return json(res, 401, { ok: false, error: "unauthorized" }), true;
+      emitSessionRotated({
+        userId: sessionCtx.user.id,
+        sessionId: sessionCtx.sessionId,
+        oldTokenHash: sessionCtx.tokenHash,
+        newTokenHash: nextTokenHash,
+      });
       return json(res, 200, { ok: true, sessionToken: newToken, sessionId: sessionCtx.sessionId, expiresAt }), true;
     }
     if (path === "/api/auth/mobile/pair" && req.method === "POST") {

@@ -22,6 +22,7 @@ export type PreparedDraft = {
   expiresAt: string;
   dryRun: boolean;
   confirmationRequired: true;
+  created?: boolean;
 };
 
 export type DraftSnapshot = {
@@ -135,7 +136,8 @@ const DRAFT_TABLE = `
     idempotency_key TEXT,
     content_hash TEXT NOT NULL,
     provider_message_id TEXT,
-    source TEXT
+    source TEXT,
+    expiry_notified INTEGER NOT NULL DEFAULT 0
   )
 `;
 
@@ -318,6 +320,9 @@ export class DraftStore {
     if (!columns.includes("reject_reason")) {
       this.db.exec("ALTER TABLE drafts ADD COLUMN reject_reason TEXT");
     }
+    if (!columns.includes("expiry_notified")) {
+      this.db.exec("ALTER TABLE drafts ADD COLUMN expiry_notified INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   static async open(path: string, key: Buffer): Promise<DraftStore> {
@@ -368,53 +373,58 @@ export class DraftStore {
       ...(input.icalendar ? { icalendar: input.icalendar } : {}),
       ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
     });
-    if (idempotencyKey) {
-      const existing = this.findRowByIdempotencyKey(owner, idempotencyKey);
-      if (existing) {
-        if (existing.content_hash !== contentHash)
-          throw new IdempotencyConflictError();
-        return {
-          draftId: existing.id,
-          status: this.effectiveStatus(existing, now.getTime()),
-          expiresAt: existing.expires_at,
-          dryRun: !!existing.dry_run,
-          confirmationRequired: true,
-        };
+    const tx = this.db.transaction((): PreparedDraft => {
+      if (idempotencyKey) {
+        const existing = this.findRowByIdempotencyKey(owner, idempotencyKey);
+        if (existing) {
+          if (existing.content_hash !== contentHash)
+            throw new IdempotencyConflictError();
+          return {
+            draftId: existing.id,
+            status: this.effectiveStatus(existing, now.getTime()),
+            expiresAt: existing.expires_at,
+            dryRun: !!existing.dry_run,
+            confirmationRequired: true,
+            created: false,
+          };
+        }
       }
-    }
-    const id = `draft_${randomUUID()}`;
-    const createdAt = now;
-    const expiresAt = new Date(now.getTime() + EXPIRY_GRACE_MS);
-    this.db
-      .prepare(
-        "INSERT INTO drafts (id, owner, mailbox_id, recipients_to, recipients_cc, recipients_bcc, subject_cipher, text_cipher, attachments_cipher, status, created_at, expires_at, dry_run, idempotency_key, content_hash, source, ical_cipher, reply_to_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?, ?, ?, ?, ?, ?)",
-      )
-      .run(
-        id,
-        owner,
-        input.mailboxId,
-        JSON.stringify(to),
-        JSON.stringify(cc),
-        JSON.stringify(bcc),
-        encrypt(this.key, input.subject),
-        encrypt(this.key, input.text),
-        attachments.length ? encrypt(this.key, JSON.stringify(attachments)) : null,
-        createdAt.toISOString(),
-        expiresAt.toISOString(),
-        dryRun ? 1 : 0,
-        idempotencyKey || null,
-        contentHash,
-        params.source ?? "web",
-        input.icalendar ? encrypt(this.key, input.icalendar) : null,
-        input.replyToMessageId || null,
-      );
-    return {
-      draftId: id,
-      status: "prepared",
-      expiresAt: expiresAt.toISOString(),
-      dryRun,
-      confirmationRequired: true,
-    };
+      const id = `draft_${randomUUID()}`;
+      const createdAt = now;
+      const expiresAt = new Date(now.getTime() + EXPIRY_GRACE_MS);
+      this.db
+        .prepare(
+          "INSERT INTO drafts (id, owner, mailbox_id, recipients_to, recipients_cc, recipients_bcc, subject_cipher, text_cipher, attachments_cipher, status, created_at, expires_at, dry_run, idempotency_key, content_hash, source, ical_cipher, reply_to_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          id,
+          owner,
+          input.mailboxId,
+          JSON.stringify(to),
+          JSON.stringify(cc),
+          JSON.stringify(bcc),
+          encrypt(this.key, input.subject),
+          encrypt(this.key, input.text),
+          attachments.length ? encrypt(this.key, JSON.stringify(attachments)) : null,
+          createdAt.toISOString(),
+          expiresAt.toISOString(),
+          dryRun ? 1 : 0,
+          idempotencyKey || null,
+          contentHash,
+          params.source ?? "web",
+          input.icalendar ? encrypt(this.key, input.icalendar) : null,
+          input.replyToMessageId || null,
+        );
+      return {
+        draftId: id,
+        status: "prepared",
+        expiresAt: expiresAt.toISOString(),
+        dryRun,
+        confirmationRequired: true,
+        created: true,
+      };
+    });
+    return tx.immediate();
   }
 
   getDraft(owner: string, draftId: string, now: Date): DraftSnapshot | null {
@@ -526,6 +536,31 @@ export class DraftStore {
       .prepare("UPDATE drafts SET status = 'rejected', reject_reason = ? WHERE id = ?")
       .run(reason ?? null, row.id);
     return this.snapshot({ ...row, status: "rejected", reject_reason: reason ?? null }, now.getTime());
+  }
+
+  claimExpiringDrafts(now: Date, withinMs: number): DraftListItem[] {
+    const nowIso = now.toISOString();
+    const cutoffIso = new Date(now.getTime() + Math.max(0, withinMs)).toISOString();
+    const tx = this.db.transaction((): DraftListItem[] => {
+      const rows = this.db
+        .prepare(
+          `SELECT id, owner, mailbox_id, recipients_to, recipients_cc, recipients_bcc, subject_cipher, status, created_at, expires_at, dry_run, source, reject_reason
+           FROM drafts
+           WHERE status = 'prepared'
+             AND expiry_notified = 0
+             AND expires_at > ?
+             AND expires_at <= ?
+           ORDER BY expires_at ASC`,
+        )
+        .all(nowIso, cutoffIso) as DraftRow[];
+      if (rows.length === 0) return [];
+      const mark = this.db.prepare("UPDATE drafts SET expiry_notified = 1 WHERE id = ?");
+      for (const row of rows) {
+        mark.run(row.id);
+      }
+      return rows.map((row) => this.listItem(row, now.getTime()));
+    });
+    return tx.immediate();
   }
 
   countRowsForOwner(owner: string): number {

@@ -1086,6 +1086,45 @@ export class MailCache {
     tx();
   }
 
+  getCachedMessageSummary(ownerKey: string, messageId: string, mailboxId?: string): MessageSummary | null {
+    if (this.closed || !messageId) return null;
+    const row = (
+      mailboxId
+        ? this.db
+            .prepare(
+              `SELECT message_id, mailbox_id, subject, sender, received_at, received_ms, labels_json, unread, starred, conversation_id, attachments_json
+               FROM cached_messages
+               WHERE owner_key = ? AND message_id = ? AND mailbox_id = ?
+               LIMIT 1`,
+            )
+            .get(ownerKey, messageId, mailboxId)
+        : this.db
+            .prepare(
+              `SELECT message_id, mailbox_id, subject, sender, received_at, received_ms, labels_json, unread, starred, conversation_id, attachments_json
+               FROM cached_messages
+               WHERE owner_key = ? AND message_id = ?
+               ORDER BY received_ms DESC
+               LIMIT 1`,
+            )
+            .get(ownerKey, messageId)
+    ) as CachedMessageRow | undefined;
+    if (!row) return null;
+    return {
+      id: row.message_id,
+      mailboxId: row.mailbox_id,
+      subject: row.subject,
+      from: row.sender,
+      receivedAt: row.received_at,
+      labels: parseJson<string[]>(row.labels_json, []),
+      unread: row.unread === 1,
+      starred: row.starred === 1,
+      ...(row.conversation_id ? { conversationId: row.conversation_id } : {}),
+      ...(row.attachments_json
+        ? { attachments: parseJson<AttachmentInfo[]>(row.attachments_json, []) }
+        : {}),
+    };
+  }
+
   getSyncStatus(ownerKey: string, mailboxId: string): SyncStatusView | null {
     if (this.closed) return null;
     const state = this.readSyncState(ownerKey, mailboxId);
