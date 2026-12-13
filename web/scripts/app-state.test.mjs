@@ -158,3 +158,44 @@ test("draft gate renders sent drafts as a success state instead of an error", ()
   assert.match(draftGatePage, /<label v-if="draft && isPrepared" class="confirm"/);
   assert.match(styles, /\.banner-success\s*\{/);
 });
+
+test("narrow-screen layout uses a collapsible drawer, bottom nav, card tables, and sticky draft gate dock", async () => {
+  const appIcon = await readFile(new URL("../src/components/AppIcon.vue", import.meta.url), "utf8");
+  const draftsPage = await readFile(new URL("../src/pages/Drafts.vue", import.meta.url), "utf8");
+  const approvalsPage = await readFile(new URL("../src/pages/Approvals.vue", import.meta.url), "utf8");
+
+  assert.match(appIcon, /menu:\s*'/);
+  assert.match(appIcon, /close:\s*'/);
+
+  assert.match(source, /const mobileNavOpen = ref\(false\)/);
+  assert.match(source, /watch\(\(\) => route\.fullPath,\s*\(\) => \{\s*mobileNavOpen\.value = false;\s*\}\)/);
+  assert.match(source, /event\.key === "Escape" && mobileNavOpen\.value/);
+  assert.match(source, /function chooseFolder\(id: string\) \{[\s\S]*?mobileNavOpen\.value = false;/);
+  assert.match(source, /function openInbox\(\) \{[\s\S]*?mobileNavOpen\.value = false;/);
+  assert.match(source, /<button class="mobile-menu-btn"[\s\S]*?aria-controls="app-sidebar"[\s\S]*?aria-label="打开导航菜单"/);
+  assert.match(source, /<div v-if="mobileNavOpen" class="sidebar-backdrop"[\s\S]*?<nav id="app-sidebar" class="sidebar" :class="\{ open: mobileNavOpen \}"/);
+  assert.match(source, /<div class="sidebar-mobile-head">/);
+  assert.match(source, /<nav class="mobile-bottom-nav" aria-label="移动端快捷导航">[\s\S]*?to="\/mail\/drafts"[\s\S]*?to="\/mail\/approvals"[\s\S]*?to="\/mail"[\s\S]*?mobileNavOpen = !mobileNavOpen/);
+
+  for (const page of [draftsPage, approvalsPage]) {
+    assert.match(page, /<table class="data-table responsive-cards">/);
+    assert.match(page, /class="col-subject cell-primary" data-label="主题"/);
+    assert.match(page, /class="cell-status" data-label="状态"/);
+    assert.match(page, /cell-actions" data-label="操作"/);
+  }
+  assert.match(approvalsPage, /<tr v-if="!drafts\.length">\s*<td :colspan="bucket === 'rejected' \? 8 : 7">/);
+
+  assert.match(draftGatePage, /<div class="gate-confirm-dock" :class="\{ 'is-prepared': draft && isPrepared \}">/);
+
+  assert.match(styles, /\.mobile-menu-btn,\s*\.sidebar-mobile-head,\s*\.sidebar-backdrop,\s*\.mobile-bottom-nav\s*\{\s*display:\s*none;\s*\}/);
+  const mobileMedia = styles.split("@media (max-width: 700px)")[1]?.split("@media (max-width: 420px)")[0] ?? "";
+  assert.match(mobileMedia, /\.sidebar\s*\{[^}]*position:\s*fixed;[^}]*transform:\s*translateX\(-104%\);/);
+  assert.match(mobileMedia, /\.sidebar\.open\s*\{\s*transform:\s*translateX\(0\);\s*\}/);
+  assert.match(mobileMedia, /\.mobile-bottom-nav\s*\{[^}]*position:\s*fixed;[^}]*grid-template-columns:\s*repeat\(4,\s*1fr\);/);
+  assert.match(mobileMedia, /\.statusbar\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(mobileMedia, /\.kpi-strip\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(mobileMedia, /\.data-table\.responsive-cards\s+thead\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(mobileMedia, /\.app-shell:has\(\.sidebar\.open\)\s+\.mobile-bottom-nav\s*\{[^}]*pointer-events:\s*none;/);
+  assert.match(mobileMedia, /\.gate-confirm-dock\.is-prepared\s*\{[^}]*border-radius:\s*14px;/);
+  assert.match(mobileMedia, /\.gate-confirm-dock\.is-prepared\s+\.actions\s*>\s*:is\(button,\s*a\)\s*\{[^}]*min-height:\s*44px;/);
+});

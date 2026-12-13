@@ -93,20 +93,20 @@ onMounted(load);
     <div v-for="n in 4" :key="n" class="table-skel-row"><span></span><span></span><span></span><span></span></div>
   </div>
   <div v-else class="data-table-wrap">
-    <table class="data-table">
+    <table class="data-table responsive-cards">
       <thead>
         <tr><th>主题</th><th>收件人</th><th>发件身份</th><th>起草人</th><th>创建时间</th><th>状态</th><th v-if="bucket === 'rejected'">原因码</th><th></th></tr>
       </thead>
       <tbody>
         <tr v-for="draft in drafts" :key="draft.id">
-          <td class="col-subject">{{ draft.subject || "（无主题）" }}</td>
-          <td class="col-recipients">{{ draft.to.join("、") || "无" }}</td>
-          <td class="nowrap">{{ draft.from || "—" }}</td>
-          <td class="nowrap">{{ draft.ownerEmail || "—" }}</td>
-          <td class="nowrap tabular">{{ formatTime(draft.createdAt) }}</td>
-          <td><span class="status-badge" :class="statusClass(draft.status)">{{ statusLabel(draft.status) }}</span></td>
-          <td v-if="bucket === 'rejected'">{{ draft.rejectReason ? (REASONS[draft.rejectReason] ?? draft.rejectReason) : "—" }}</td>
-          <td class="nowrap"><router-link :to="`/mail/approvals/${encodeURIComponent(draft.id)}`">打开</router-link></td>
+          <td class="col-subject cell-primary" data-label="主题">{{ draft.subject || "（无主题）" }}</td>
+          <td class="col-recipients" data-label="收件人">{{ draft.to.join("、") || "无" }}</td>
+          <td class="nowrap" data-label="发件身份">{{ draft.from || "—" }}</td>
+          <td class="nowrap" data-label="起草人">{{ draft.ownerEmail || "—" }}</td>
+          <td class="nowrap tabular" data-label="创建时间">{{ formatTime(draft.createdAt) }}</td>
+          <td class="cell-status" data-label="状态"><span class="status-badge" :class="statusClass(draft.status)">{{ statusLabel(draft.status) }}</span></td>
+          <td v-if="bucket === 'rejected'" data-label="原因码">{{ draft.rejectReason ? (REASONS[draft.rejectReason] ?? draft.rejectReason) : "—" }}</td>
+          <td class="nowrap cell-actions" data-label="操作"><router-link :to="`/mail/approvals/${encodeURIComponent(draft.id)}`">打开</router-link></td>
         </tr>
         <tr v-if="!drafts.length">
           <td :colspan="bucket === 'rejected' ? 8 : 7">

@@ -123,7 +123,7 @@ onMounted(load);
     <p>Agent 写好的草稿会出现在这里。你在草稿闸门里生成的草稿也会进入这个队列。</p>
   </div>
   <div v-else class="data-table-wrap">
-    <table class="data-table">
+    <table class="data-table responsive-cards">
       <thead>
         <tr>
           <th>主题</th>
@@ -138,14 +138,14 @@ onMounted(load);
       </thead>
       <tbody>
         <tr v-for="draft in drafts" :key="draft.id">
-          <td class="col-subject">{{ draft.subject || "（无主题）" }}</td>
-          <td class="col-recipients">{{ recipients(draft) }}</td>
-          <td class="nowrap">{{ draft.from || draft.mailboxId }}</td>
-          <td class="nowrap tabular">{{ formatTime(draft.createdAt) }}</td>
-          <td class="nowrap tabular">{{ formatTime(draft.expiresAt) }}</td>
-          <td class="nowrap">{{ sourceLabel(draft.source) }}</td>
-          <td><span class="status-badge" :class="statusClass(draft.status)">{{ statusLabel(draft.status) }}</span></td>
-          <td class="row-actions">
+          <td class="col-subject cell-primary" data-label="主题">{{ draft.subject || "（无主题）" }}</td>
+          <td class="col-recipients" data-label="收件人">{{ recipients(draft) }}</td>
+          <td class="nowrap" data-label="发件身份">{{ draft.from || draft.mailboxId }}</td>
+          <td class="nowrap tabular" data-label="创建时间">{{ formatTime(draft.createdAt) }}</td>
+          <td class="nowrap tabular" data-label="过期时间">{{ formatTime(draft.expiresAt) }}</td>
+          <td class="nowrap" data-label="来源">{{ sourceLabel(draft.source) }}</td>
+          <td class="cell-status" data-label="状态"><span class="status-badge" :class="statusClass(draft.status)">{{ statusLabel(draft.status) }}</span></td>
+          <td class="row-actions cell-actions" data-label="操作">
             <router-link :to="`/mail/drafts/${encodeURIComponent(draft.id)}`">打开</router-link>
             <button
               v-if="draft.status === 'prepared'"

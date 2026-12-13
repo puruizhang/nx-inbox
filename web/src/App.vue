@@ -18,6 +18,7 @@ const selectedConnection = ref(localStorage.getItem("nx-inbox-connection") ?? ""
 const authError = ref(false);
 const mailboxMenuOpen = ref(false);
 const mailboxMenuRef = ref<HTMLElement | null>(null);
+const mobileNavOpen = ref(false);
 const FOLDER_ORDER = ["inbox", "sent", "drafts", "archive", "junk", "other"];
 function connectionKey(box: Mailbox): string {
   return box.connectionId || box.id;
@@ -206,12 +207,14 @@ function chooseConnection(id: string) {
 function chooseFolder(id: string) {
   const box = visibleFolders.value.find((item) => item.id === id);
   if (!box) return;
+  mobileNavOpen.value = false;
   applyFolder(box);
   if (route.path !== "/mail" || route.query.mailboxId !== box.id) {
     void router.push({ path: "/mail", query: { mailboxId: box.id } });
   }
 }
 function openInbox() {
+  mobileNavOpen.value = false;
   const inbox = visibleFolders.value.find((box) => box.folderRole === "inbox") ?? visibleFolders.value[0];
   if (inbox) {
     applyFolder(inbox);
@@ -235,15 +238,25 @@ function useRouteMailbox() {
   const box = mailboxes.value.find((item) => item.id === id);
   if (box) applyFolder(box, false);
 }
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && mobileNavOpen.value) {
+    mobileNavOpen.value = false;
+  }
+}
 onMounted(() => {
   health();
   window.addEventListener("nx-inbox-auth-error", showAuthError);
+  window.addEventListener("keydown", onKeydown);
 });
 watch(() => route.path, syncShellState, { immediate: true });
+watch(() => route.fullPath, () => {
+  mobileNavOpen.value = false;
+});
 watch(() => route.query.mailboxId, useRouteMailbox);
-onUnmounted(() =>
-  window.removeEventListener("nx-inbox-auth-error", showAuthError),
-);
+onUnmounted(() => {
+  window.removeEventListener("nx-inbox-auth-error", showAuthError);
+  window.removeEventListener("keydown", onKeydown);
+});
 function showAuthError() {
   if (!isAuthRoute(route.path)) authError.value = true;
 }
@@ -255,6 +268,7 @@ function showAuthError() {
     <a class="skip-link" href="#main-content">跳至主内容</a>
     <header class="topbar">
       <span class="route-progress" :class="{ active: routeLoading }" aria-hidden="true"></span>
+      <button class="mobile-menu-btn" type="button" :aria-expanded="mobileNavOpen" aria-controls="app-sidebar" aria-label="打开导航菜单" @click="mobileNavOpen = !mobileNavOpen"><AppIcon :name="mobileNavOpen ? 'close' : 'menu'" :size="18" /></button>
       <router-link to="/mail" class="wordmark"><span>Nx</span><b>Nx Inbox</b></router-link><small>邮箱 MCP 中枢</small>
       <div class="topbar-spacer"></div>
       <div class="mailbox-switcher">
@@ -272,7 +286,12 @@ function showAuthError() {
       <router-link to="/settings/mailboxes" class="top-action"><AppIcon name="settings" :size="16" />设置</router-link><button class="top-action" type="button" @click="logout"><AppIcon name="logout" :size="16" />退出</button>
     </header>
     <div class="shell-body">
-      <nav class="sidebar" aria-label="主导航">
+      <div v-if="mobileNavOpen" class="sidebar-backdrop" aria-hidden="true" @click="mobileNavOpen = false"></div>
+      <nav id="app-sidebar" class="sidebar" :class="{ open: mobileNavOpen }" aria-label="主导航">
+        <div class="sidebar-mobile-head">
+          <span>导航菜单</span>
+          <button type="button" class="sidebar-close-btn" aria-label="关闭导航菜单" @click="mobileNavOpen = false"><AppIcon name="close" :size="18" /></button>
+        </div>
         <div class="nav-group">
           <h2>邮件</h2>
           <router-link to="/mail" active-class="" exact-active-class="" :class="{ 'router-link-active': isInboxNavActive }" @click="openInbox"><span class="nav-icon tone-teal"><AppIcon name="inbox" :size="15" /></span>收件箱</router-link>
@@ -310,5 +329,11 @@ function showAuthError() {
       <i :class="healthy ? 'ok' : 'bad'"></i> GET /health
       {{ healthy ? "正常" : "未连接" }}
     </footer>
+    <nav class="mobile-bottom-nav" aria-label="移动端快捷导航">
+      <router-link to="/mail/drafts" active-class="" exact-active-class="" :class="{ active: route.path.startsWith('/mail/drafts') }"><AppIcon name="clock" :size="18" /><span>待确认</span></router-link>
+      <router-link to="/mail/approvals" active-class="" exact-active-class="" :class="{ active: route.path.startsWith('/mail/approvals') }"><AppIcon name="check" :size="18" /><span>待审批</span></router-link>
+      <router-link to="/mail" active-class="" exact-active-class="" :class="{ active: isInboxNavActive }" @click="openInbox"><AppIcon name="inbox" :size="18" /><span>收件</span></router-link>
+      <button type="button" :class="{ active: mobileNavOpen }" :aria-expanded="mobileNavOpen" aria-controls="app-sidebar" @click="mobileNavOpen = !mobileNavOpen"><AppIcon :name="mobileNavOpen ? 'close' : 'menu'" :size="18" /><span>菜单</span></button>
+    </nav>
   </div></template>
 </template>

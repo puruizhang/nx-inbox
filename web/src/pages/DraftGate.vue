@@ -243,65 +243,67 @@ onMounted(load);
   <p v-if="error" class="error">
     {{ error }} <button class="text-button" @click="load">重试读取</button>
   </p>
-  <label v-if="draft && isPrepared" class="confirm"
-    ><input v-model="confirmed" type="checkbox" />
-    我已核对收件人与正文，确认发出</label
-  >
-  <label v-if="draft && isPrepared" class="confirm"
-    ><input v-model="onceDryRun" type="checkbox" />
-    本次只做 dry-run，不改变全局开关</label
-  >
-  <label v-if="approval && draft && isPrepared" class="stack-field"
-    >拒绝原因码
-    <select v-model="reason">
-      <option v-for="item in REASONS" :key="item.value" :value="item.value">{{ item.label }}</option>
-    </select>
-  </label>
-  <p v-if="draft && isPrepared" class="send-hint">
-    {{
-      missingSend
-        ? "请先用本人账号登录，再回到确认页发送。"
-        : "发送使用你的登录会话，无需粘贴任何口令。确认页不能改附件。"
-    }}
-  </p>
-  <p v-if="toast" class="toast success" role="status">{{ toast }}</p>
-  <p v-if="lastDryRun" class="hint">本次仅执行了 dry-run 模拟，未真正发出，草稿仍保持待确认状态。</p>
-  <div class="actions">
-    <template v-if="draft && isSent">
-      <router-link
-        class="primary"
-        :to="sentMailboxId ? { path: '/mail', query: { mailboxId: sentMailboxId } } : { path: '/mail' }"
-      >
-        打开已发送
-      </router-link>
-      <button class="secondary" @click="router.push(approval ? '/mail/approvals' : '/mail/drafts')">
-        {{ approval ? "返回审批队列" : "返回草稿列表" }}
-      </button>
-    </template>
-    <template v-else-if="draft && isPrepared">
-      <button v-if="approval" class="secondary" @click="router.push('/mail/approvals')">返回</button>
-      <button v-if="!approval" class="danger" @click="discard">废弃</button>
-      <button
-        v-if="approval"
-        class="danger"
-        :disabled="sending"
-        @click="rejectHeld"
-      >
-        拒绝
-      </button>
-      <button
-        class="primary"
-        :disabled="!confirmed || sending"
-        @click="send"
-      >
-        {{ sending ? "正在确认…" : approval ? "批准并提交" : "确认发送" }}
-      </button>
-    </template>
-    <template v-else-if="draft">
-      <button v-if="isSending" class="secondary" @click="load">刷新状态</button>
-      <button class="secondary" @click="router.push(approval ? '/mail/approvals' : '/mail/drafts')">
-        {{ approval ? "返回审批队列" : "返回草稿列表" }}
-      </button>
-    </template>
+  <div class="gate-confirm-dock" :class="{ 'is-prepared': draft && isPrepared }">
+    <label v-if="draft && isPrepared" class="confirm"
+      ><input v-model="confirmed" type="checkbox" />
+      我已核对收件人与正文，确认发出</label
+    >
+    <label v-if="draft && isPrepared" class="confirm"
+      ><input v-model="onceDryRun" type="checkbox" />
+      本次只做 dry-run，不改变全局开关</label
+    >
+    <label v-if="approval && draft && isPrepared" class="stack-field"
+      >拒绝原因码
+      <select v-model="reason">
+        <option v-for="item in REASONS" :key="item.value" :value="item.value">{{ item.label }}</option>
+      </select>
+    </label>
+    <p v-if="draft && isPrepared" class="send-hint">
+      {{
+        missingSend
+          ? "请先用本人账号登录，再回到确认页发送。"
+          : "发送使用你的登录会话，无需粘贴任何口令。确认页不能改附件。"
+      }}
+    </p>
+    <p v-if="toast" class="toast success" role="status">{{ toast }}</p>
+    <p v-if="lastDryRun" class="hint">本次仅执行了 dry-run 模拟，未真正发出，草稿仍保持待确认状态。</p>
+    <div class="actions">
+      <template v-if="draft && isSent">
+        <router-link
+          class="primary"
+          :to="sentMailboxId ? { path: '/mail', query: { mailboxId: sentMailboxId } } : { path: '/mail' }"
+        >
+          打开已发送
+        </router-link>
+        <button class="secondary" @click="router.push(approval ? '/mail/approvals' : '/mail/drafts')">
+          {{ approval ? "返回审批队列" : "返回草稿列表" }}
+        </button>
+      </template>
+      <template v-else-if="draft && isPrepared">
+        <button v-if="approval" class="secondary" @click="router.push('/mail/approvals')">返回</button>
+        <button v-if="!approval" class="danger" @click="discard">废弃</button>
+        <button
+          v-if="approval"
+          class="danger"
+          :disabled="sending"
+          @click="rejectHeld"
+        >
+          拒绝
+        </button>
+        <button
+          class="primary"
+          :disabled="!confirmed || sending"
+          @click="send"
+        >
+          {{ sending ? "正在确认…" : approval ? "批准并提交" : "确认发送" }}
+        </button>
+      </template>
+      <template v-else-if="draft">
+        <button v-if="isSending" class="secondary" @click="load">刷新状态</button>
+        <button class="secondary" @click="router.push(approval ? '/mail/approvals' : '/mail/drafts')">
+          {{ approval ? "返回审批队列" : "返回草稿列表" }}
+        </button>
+      </template>
+    </div>
   </div>
 </template>
