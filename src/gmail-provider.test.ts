@@ -17,13 +17,32 @@ import Database from "better-sqlite3";
 import { simpleParser } from "mailparser";
 
 test("RFC822 builders reject injected headers in every header field", () => {
-  const mail: OutgoingMail = { from: "sender@example.test", to: ["Alice <alice@example.test>"], cc: [], bcc: [], subject: "Safe subject", text: "Body" };
+  const mail: OutgoingMail = {
+    from: "sender@example.test",
+    to: ["Alice <alice@example.test>"],
+    cc: [],
+    bcc: [],
+    subject: "Safe subject",
+    text: "Body",
+    inReplyTo: "<orig@example.test>",
+    references: ["<root@example.test>", "<orig@example.test>"],
+  };
   for (const build of [buildRfc822, buildSentCopyRaw]) {
-    assert.match(build(mail), /To: Alice <alice@example.test>\r\n/);
+    const built = build(mail);
+    assert.match(built, /To: Alice <alice@example.test>\r\n/);
+    assert.match(built, /In-Reply-To: <orig@example\.test>\r\n/);
+    assert.match(built, /References: <root@example\.test> <orig@example\.test>\r\n/);
     for (const injected of ["\r\nBcc: evil@example.test", "\nBcc: evil@example.test", "\rBcc: evil@example.test", "\0hidden"]) {
-      for (const field of ["from", "subject", "to", "cc", "bcc"] as const) {
+      for (const field of ["from", "subject", "to", "cc", "bcc", "inReplyTo", "references"] as const) {
         const value = `a@example.test${injected}`;
-        assert.throws(() => build({ ...mail, [field]: field === "from" || field === "subject" ? value : [value] }), /control characters/);
+        assert.throws(
+          () =>
+            build({
+              ...mail,
+              [field]: field === "from" || field === "subject" || field === "inReplyTo" ? value : [value],
+            }),
+          /control characters/,
+        );
       }
     }
   }
@@ -85,6 +104,7 @@ const requestPaths: string[] = [];
 const modifyBodies: unknown[] = [];
 const messageFormats: string[] = [];
 const sentRawBodies: string[] = [];
+const sentPayloads: Array<{ raw?: string; threadId?: string }> = [];
 let failRefresh = false;
 let oversizedAttachment = false;
 let actualOversizedAttachment = false;
@@ -159,6 +179,8 @@ const fake = createServer(async (req, res) => {
           { name: "Subject", value: "季度财务报告" },
           { name: "From", value: "finance@gmail.example" },
           { name: "To", value: "owner@gmail.example" },
+          { name: "Message-ID", value: "<gm-1-orig@gmail.example>" },
+          { name: "References", value: "<gm-0-root@gmail.example>" },
         ],
         parts: [
           { mimeType: "text/plain", body: { data: Buffer.from("这是 Gmail 正文。", "utf8").toString("base64url") } },
@@ -199,8 +221,9 @@ const fake = createServer(async (req, res) => {
     return;
   }
   if (req.method === "POST" && url.pathname === "/gmail/v1/users/me/messages/send") {
-    const payload = JSON.parse(await readBody(req)) as { raw?: string };
+    const payload = JSON.parse(await readBody(req)) as { raw?: string; threadId?: string };
     sentRawBodies.push(payload.raw ?? "");
+    sentPayloads.push(payload);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ id: "sent-1" }));
     return;
@@ -496,6 +519,67 @@ test("google callback stores an encrypted refresh token and the real api can lis
     assert.equal(sent.body.sent, true);
     assert.match(String(sent.body.providerMessageId), /^gmail-sent-/);
     assert.equal(requestPaths.filter((entry) => entry.includes("/messages/send")).length, sendsBefore + 1);
+
+    const bogusReply = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sendAuth,
+      body: {
+        mailboxId: inbox.id,
+        to: ["finance@gmail.example"],
+        subject: "Re: 季度财务报告",
+        text: "不存在的原邮件",
+        replyToMessageId: "bogus-id-xyz",
+        idempotency_key: "gmail-draft-bogus-reply",
+      },
+    });
+    assert.equal(bogusReply.status, 404);
+    assert.equal(bogusReply.body.error, "not_found");
+
+    const connId = inbox.id.slice(0, inbox.id.lastIndexOf("-"));
+    const realGmailMsgId = `${connId}-msg-${Buffer.from("gm-1", "utf8").toString("base64url")}`;
+    const replyDraft = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sendAuth,
+      body: {
+        mailboxId: inbox.id,
+        to: ["finance@gmail.example"],
+        subject: "Re: 季度财务报告",
+        text: "收到，已核对。",
+        replyToMessageId: realGmailMsgId,
+        idempotency_key: "gmail-draft-threaded-reply",
+      },
+    });
+    assert.equal(replyDraft.status, 201, JSON.stringify(replyDraft.body));
+    assert.equal(replyDraft.body.replyToMessageId, realGmailMsgId);
+    assert.equal(replyDraft.body.inReplyTo, "<gm-1-orig@gmail.example>");
+    assert.deepEqual(replyDraft.body.references, ["<gm-0-root@gmail.example>", "<gm-1-orig@gmail.example>"]);
+    assert.equal(replyDraft.body.threadId, "thread-1");
+
+    const draftDetail = await call(app, {
+      path: `/api/mail/drafts/${replyDraft.body.draftId}`,
+      headers: sendAuth,
+    });
+    assert.equal(draftDetail.status, 200);
+    assert.equal(draftDetail.body.draft.replyToMessageId, realGmailMsgId);
+    assert.equal(draftDetail.body.draft.inReplyTo, "<gm-1-orig@gmail.example>");
+    assert.deepEqual(draftDetail.body.draft.references, ["<gm-0-root@gmail.example>", "<gm-1-orig@gmail.example>"]);
+    assert.equal(draftDetail.body.draft.threadId, "thread-1");
+
+    const replySent = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${replyDraft.body.draftId}/send`,
+      headers: sendAuth,
+      body: { confirmed: true },
+    });
+    assert.equal(replySent.status, 200, JSON.stringify(replySent.body));
+    assert.equal(replySent.body.sent, true);
+    const lastPayload = sentPayloads.at(-1)!;
+    assert.equal(lastPayload.threadId, "thread-1");
+    const rawDecoded = Buffer.from(lastPayload.raw ?? "", "base64url").toString("utf8");
+    assert.match(rawDecoded, /In-Reply-To: <gm-1-orig@gmail\.example>\r\n/);
+    assert.match(rawDecoded, /References: <gm-0-root@gmail\.example> <gm-1-orig@gmail\.example>\r\n/);
   } finally {
     delete process.env.NX_INBOX_SEND_DRY_RUN;
   }
@@ -525,6 +609,232 @@ test("a failed google refresh marks needs_reauth and does not echo the token", a
   assert.equal(status.status, "needs_reauth");
   assert.equal(status.last_error, "Google authorization requires reconnection");
   app.close();
+});
+
+test("GmailApiProvider coalesces concurrent token refreshes and ignores transient 503/429 for onAuthorizationLost", async () => {
+  let tokenHits = 0;
+  let tokenStatus = 200;
+  const authLost: string[] = [];
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname === "/token") {
+      tokenHits += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (tokenStatus !== 200) {
+        res.writeHead(tokenStatus, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "temporarily_unavailable" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ access_token: `access-${tokenHits}`, expires_in: 3600 }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ labels: [{ id: "INBOX", name: "INBOX" }] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const localPort = (server.address() as { port: number }).port;
+  try {
+    const concurrentProvider = new gmail.GmailApiProvider({
+      connectionId: "gmail-coalesce",
+      address: "owner@gmail.example",
+      refreshToken: "rt-1",
+      clientId: "cid",
+      clientSecret: "csec",
+      endpoints: {
+        authorize: `http://127.0.0.1:${localPort}/auth`,
+        token: `http://127.0.0.1:${localPort}/token`,
+        userinfo: `http://127.0.0.1:${localPort}/userinfo`,
+        api: `http://127.0.0.1:${localPort}/api`,
+      },
+      onAuthorizationLost: (msg) => authLost.push(msg),
+    });
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, idx) =>
+        (idx % 2 === 0
+          ? concurrentProvider
+          : new gmail.GmailApiProvider({
+              connectionId: "gmail-coalesce",
+              address: "owner@gmail.example",
+              refreshToken: "rt-1",
+              clientId: "cid",
+              clientSecret: "csec",
+              endpoints: {
+                authorize: `http://127.0.0.1:${localPort}/auth`,
+                token: `http://127.0.0.1:${localPort}/token`,
+                userinfo: `http://127.0.0.1:${localPort}/userinfo`,
+                api: `http://127.0.0.1:${localPort}/api`,
+              },
+              onAuthorizationLost: (msg) => authLost.push(msg),
+            })
+        ).listMailboxes(),
+      ),
+    );
+    assert.equal(results.length, 12);
+    assert.equal(tokenHits, 1);
+
+    tokenStatus = 503;
+    const transientProvider = new gmail.GmailApiProvider({
+      connectionId: "gmail-503",
+      address: "owner@gmail.example",
+      refreshToken: "rt-2",
+      clientId: "cid",
+      clientSecret: "csec",
+      endpoints: {
+        authorize: `http://127.0.0.1:${localPort}/auth`,
+        token: `http://127.0.0.1:${localPort}/token`,
+        userinfo: `http://127.0.0.1:${localPort}/userinfo`,
+        api: `http://127.0.0.1:${localPort}/api`,
+      },
+      onAuthorizationLost: (msg) => authLost.push(msg),
+    });
+    await assert.rejects(() => transientProvider.listMailboxes());
+    assert.equal(authLost.length, 0);
+
+    tokenStatus = 429;
+    await assert.rejects(() => transientProvider.listMailboxes());
+    assert.equal(authLost.length, 0);
+
+    tokenStatus = 400;
+    await assert.rejects(() => transientProvider.listMailboxes());
+    assert.equal(authLost.length, 1);
+  } finally {
+    server.close();
+  }
+});
+
+test("Gmail provider maps rawHtml, strips style/script in plainText, maps starred/conversationId, and tags oversized ClamAV scan", async () => {
+  let attachmentFetchCount = 0;
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname === "/token") {
+      fakeJson(res, 200, { access_token: "tok", expires_in: 3600 });
+      return;
+    }
+    if (url.pathname === "/api/users/me/messages") {
+      fakeJson(res, 200, { messages: [{ id: "gm-html" }] });
+      return;
+    }
+    if (url.pathname === "/api/users/me/messages/gm-html") {
+      fakeJson(res, 200, {
+        id: "gm-html",
+        threadId: "thread-html-99",
+        labelIds: ["INBOX", "STARRED"],
+        internalDate: "1764489600000",
+        payload: {
+          mimeType: "multipart/mixed",
+          headers: [
+            { name: "Subject", value: "HTML Report" },
+            { name: "From", value: "sender@gmail.example" },
+            { name: "To", value: "owner@gmail.example" },
+          ],
+          parts: [
+            {
+              mimeType: "text/html",
+              body: {
+                data: Buffer.from(
+                  "<style>body{color:red}</style><script>alert(1)</script><p>Visible body</p>",
+                  "utf8",
+                ).toString("base64url"),
+              },
+            },
+            {
+              mimeType: "text/html",
+              filename: "attached.html",
+              body: {
+                data: Buffer.from("<p>Attachment html should not override body</p>", "utf8").toString("base64url"),
+              },
+            },
+            {
+              mimeType: "application/zip",
+              filename: "big.zip",
+              body: {
+                size: 5_000_000,
+                attachmentId: "att-big",
+              },
+            },
+          ],
+        },
+      });
+      return;
+    }
+    if (url.pathname === "/api/users/me/messages/gm-html/attachments/att-big") {
+      attachmentFetchCount += 1;
+      fakeJson(res, 200, { data: Buffer.from("x").toString("base64url") });
+      return;
+    }
+    if (url.pathname === "/api/users/me/threads/thread-html-99") {
+      fakeJson(res, 200, {
+        messages: [
+          {
+            id: "gm-html",
+            threadId: "thread-html-99",
+            labelIds: ["INBOX", "STARRED"],
+            internalDate: "1764489600000",
+            payload: { headers: [{ name: "Subject", value: "HTML Report" }, { name: "From", value: "sender@gmail.example" }] },
+          },
+        ],
+      });
+      return;
+    }
+    fakeJson(res, 404, { error: "not_found" });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const localPort = (server.address() as { port: number }).port;
+  const prevClamHost = process.env.CLAMAV_HOST;
+  const prevClamPort = process.env.CLAMAV_PORT;
+  process.env.CLAMAV_HOST = "127.0.0.1";
+  process.env.CLAMAV_PORT = "3310";
+  try {
+    const provider = new GmailApiProvider({
+      connectionId: "gmail-html",
+      address: "owner@gmail.example",
+      refreshToken: "rt-html",
+      clientId: "cid",
+      clientSecret: "csec",
+      endpoints: {
+        authorize: `http://127.0.0.1:${localPort}/auth`,
+        token: `http://127.0.0.1:${localPort}/token`,
+        userinfo: `http://127.0.0.1:${localPort}/userinfo`,
+        api: `http://127.0.0.1:${localPort}/api`,
+      },
+    });
+    const inboxId = `gmail-html-${Buffer.from("INBOX").toString("base64url")}`;
+    const msgId = `gmail-html-msg-${Buffer.from("gm-html").toString("base64url")}`;
+
+    const searchHits = await provider.search("Visible", inboxId, { includeBody: true });
+    assert.equal(searchHits.length, 1);
+    assert.equal(searchHits[0]?.starred, true);
+    assert.equal(searchHits[0]?.conversationId, "thread-html-99");
+
+    const missCss = await provider.search("color:red", inboxId, { includeBody: true });
+    assert.equal(missCss.length, 0);
+
+    const readMsg = await provider.read(msgId, inboxId);
+    assert.ok(readMsg);
+    assert.equal(readMsg.starred, true);
+    assert.equal(readMsg.conversationId, "thread-html-99");
+    assert.equal(readMsg.text, "Visible body");
+    assert.match(String(readMsg.rawHtml), /Visible body/);
+    assert.equal(String(readMsg.rawHtml).includes("Attachment html"), false);
+    assert.equal(attachmentFetchCount, 0);
+    const zipAtt = readMsg.attachments?.find((a) => a.name === "big.zip");
+    assert.deepEqual(zipAtt?.scan, {
+      status: "unavailable",
+      engine: "clamav",
+      signature: "too_large",
+    });
+
+    const thread = await provider.listThread(msgId, inboxId);
+    assert.equal(thread[0]?.starred, true);
+    assert.equal(thread[0]?.conversationId, "thread-html-99");
+  } finally {
+    if (prevClamHost === undefined) delete process.env.CLAMAV_HOST;
+    else process.env.CLAMAV_HOST = prevClamHost;
+    if (prevClamPort === undefined) delete process.env.CLAMAV_PORT;
+    else process.env.CLAMAV_PORT = prevClamPort;
+    server.close();
+  }
 });
 
 after(() => {

@@ -7,6 +7,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -52,6 +53,7 @@ export default function ComposeScreen() {
 
   const [mailboxId, setMailboxId] = useState<string>(selectedMailboxId ?? "");
   const [replyToMessageId, setReplyToMessageId] = useState<string | undefined>(undefined);
+  const [replyToMailboxId, setReplyToMailboxId] = useState<string | undefined>(undefined);
   const [toList, setToList] = useState<string[]>([]);
   const [toInput, setToInput] = useState("");
   const [ccList, setCcList] = useState<string[]>([]);
@@ -66,6 +68,7 @@ export default function ComposeScreen() {
   const [pickingFiles, setPickingFiles] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [includeSignature, setIncludeSignature] = useState(true);
   const [error, setError] = useState("");
   const [warningNotice, setWarningNotice] = useState("");
 
@@ -119,7 +122,10 @@ export default function ComposeScreen() {
     setSubject(handoff.subject);
 
     if (handoff.mode === "reply") {
-      if (handoff.replyToMessageId) setReplyToMessageId(handoff.replyToMessageId);
+      if (handoff.replyToMessageId) {
+        setReplyToMessageId(handoff.replyToMessageId);
+        setReplyToMailboxId(handoff.mailboxId);
+      }
       if (handoff.to?.length) setToList(handoff.to);
       setText(`\n\n----- 原邮件 -----\n${handoff.quoteText}`);
       return;
@@ -199,6 +205,10 @@ export default function ComposeScreen() {
     [senderInboxes, mailboxId],
   );
 
+  useEffect(() => {
+    setIncludeSignature(activeSender?.signatureEnabled !== false);
+  }, [activeSender?.id, activeSender?.signatureEnabled]);
+
   const commitRecipientField = (
     raw: string,
     current: string[],
@@ -241,36 +251,46 @@ export default function ComposeScreen() {
       if (res.canceled || !res.assets?.length) return;
 
       const added: DraftAttachmentFile[] = [];
-      for (const asset of res.assets) {
-        let size = typeof asset.size === "number" ? asset.size : 0;
-        if (!size) {
-          const info = await FileSystem.getInfoAsync(asset.uri, { size: true });
-          if (info.exists && typeof info.size === "number") {
-            size = info.size;
+      try {
+        for (const asset of res.assets) {
+          try {
+            let size = typeof asset.size === "number" ? asset.size : 0;
+            if (!size) {
+              const info = await FileSystem.getInfoAsync(asset.uri, { size: true });
+              if (info.exists && typeof info.size === "number") {
+                size = info.size;
+              }
+            }
+            const check = validateDraftAttachments([
+              ...files.map((f) => ({ name: f.name, size: f.size })),
+              ...added.map((f) => ({ name: f.name, size: f.size })),
+              { name: asset.name, size },
+            ]);
+            if (!check.ok) {
+              setError(check.message);
+              break;
+            }
+            const contentBase64 = await FileSystem.readAsStringAsync(asset.uri, {
+              encoding: FileSystem.EncodingType.Base64,
+            });
+            if (!contentBase64) {
+              setError(`附件「${asset.name}」内容为空，未添加`);
+              continue;
+            }
+            added.push({
+              name: asset.name,
+              contentType: asset.mimeType || "application/octet-stream",
+              size,
+              contentBase64,
+            });
+          } finally {
+            await FileSystem.deleteAsync(asset.uri, { idempotent: true }).catch(() => undefined);
           }
         }
-        const check = validateDraftAttachments([
-          ...files.map((f) => ({ name: f.name, size: f.size })),
-          ...added.map((f) => ({ name: f.name, size: f.size })),
-          { name: asset.name, size },
-        ]);
-        if (!check.ok) {
-          setError(check.message);
-          break;
-        }
-        const contentBase64 = await FileSystem.readAsStringAsync(asset.uri, {
-          encoding: FileSystem.EncodingType.Base64,
-        });
-        if (!contentBase64) {
-          setError(`附件「${asset.name}」内容为空，未添加`);
-          continue;
-        }
-        added.push({
-          name: asset.name,
-          contentType: asset.mimeType || "application/octet-stream",
-          size,
-          contentBase64,
-        });
+      } finally {
+        await Promise.allSettled(
+          res.assets.map((asset) => FileSystem.deleteAsync(asset.uri, { idempotent: true })),
+        );
       }
       if (added.length > 0) {
         setFiles((prev) => [...prev, ...added]);
@@ -314,6 +334,15 @@ export default function ComposeScreen() {
 
     setSubmitting(true);
     try {
+      const replyFolder = replyToMailboxId ? mailboxes.find((b) => b.id === replyToMailboxId) : undefined;
+      const replyConnKey = replyFolder ? (replyFolder.connectionId || replyFolder.address || replyFolder.id) : "";
+      const activeConnKey = activeSender.connectionId || activeSender.address || activeSender.id;
+      const keepReply = Boolean(
+        replyToMessageId &&
+          (!replyToMailboxId ||
+            replyToMailboxId === activeSender.id ||
+            (replyConnKey && replyConnKey === activeConnKey)),
+      );
       const prepared = await mobileApi.createDraft(activeInstance.id, {
         mailboxId: activeSender.id,
         to: finalTo,
@@ -321,7 +350,13 @@ export default function ComposeScreen() {
         ...(finalBcc.length ? { bcc: finalBcc } : {}),
         subject: subject.trim(),
         text,
-        ...(replyToMessageId ? { replyToMessageId } : {}),
+        includeSignature,
+        ...(keepReply
+          ? {
+              replyToMessageId,
+              ...(replyToMailboxId ? { replyToMailboxId } : {}),
+            }
+          : {}),
         ...(files.length
           ? {
               attachments: files.map((f) => ({
@@ -574,6 +609,48 @@ export default function ComposeScreen() {
               style={[styles.bodyInput, { color: palette.ink }]}
             />
           </View>
+
+          {activeSender?.signature?.trim() ? (
+            <View
+              style={[
+                styles.fieldCard,
+                { backgroundColor: palette.card, borderColor: palette.layoutBorder },
+              ]}
+            >
+              <View style={styles.sigRow}>
+                <View style={styles.flex}>
+                  <Text style={[styles.sigTitle, { color: palette.ink }]}>附加本邮箱签名</Text>
+                  <Text style={[styles.sigSubtitle, { color: palette.muted }]}>
+                    {includeSignature
+                      ? "回复时位于本次正文末尾"
+                      : "本次草稿不附加签名"}
+                  </Text>
+                </View>
+                <Switch
+                  value={includeSignature}
+                  disabled={submitting}
+                  onValueChange={setIncludeSignature}
+                  trackColor={{ false: palette.uiBorder, true: palette.accent }}
+                />
+              </View>
+
+              {includeSignature ? (
+                <View
+                  style={[
+                    styles.sigPreviewBox,
+                    {
+                      backgroundColor: palette.surfaceSubtle,
+                      borderColor: palette.layoutBorder,
+                    },
+                  ]}
+                >
+                  <Text numberOfLines={3} style={[styles.sigPreviewText, { color: palette.muted }]}>
+                    {activeSender.signature}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
 
           {/* Attachments */}
           <View
@@ -899,6 +976,30 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 22,
     paddingTop: 2,
+  },
+  sigRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  sigTitle: {
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  sigSubtitle: {
+    fontSize: 11,
+    marginTop: 2,
+  },
+  sigPreviewBox: {
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  sigPreviewText: {
+    fontSize: 12,
+    lineHeight: 17,
   },
   attHeadRow: {
     flexDirection: "row",

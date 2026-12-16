@@ -164,6 +164,7 @@ export class MailCache {
     const imported = await import("better-sqlite3");
     const db = new imported.default(dbPath);
     db.pragma("journal_mode = WAL");
+    db.pragma("synchronous = NORMAL");
     db.pragma("busy_timeout = 5000");
     db.exec(`
       CREATE TABLE IF NOT EXISTS cached_mailboxes (
@@ -582,6 +583,7 @@ export class MailCache {
 
         const rows = this.queryCachedMessages(ownerKey, {
           connectionId,
+          mailboxId: primaryMailboxId,
           query: params.query,
           sender: params.sender,
           since: params.since,
@@ -643,9 +645,12 @@ export class MailCache {
   ): Promise<string> {
     const defaultId = provider.defaultMailboxId?.();
     if (defaultId) return defaultId;
+    const credVersion = provider.cacheVersion?.() ?? "";
     const cached = this.readCachedMailboxes(ownerKey, connectionId);
-    const inbox = cached.find((entry) => entry.mailbox.folderRole === "inbox") ?? cached[0];
-    if (inbox) return inbox.mailbox.id;
+    if (cached.length > 0 && cached[0].credVersion === credVersion) {
+      const inbox = cached.find((entry) => entry.mailbox.folderRole === "inbox") ?? cached[0];
+      if (inbox) return inbox.mailbox.id;
+    }
     const boxes = await this.listProviderMailboxes(ownerKey, provider, false);
     const found = boxes.find((b) => b.folderRole === "inbox") ?? boxes[0];
     return found?.id ?? `${connectionId}-primary`;
@@ -887,66 +892,96 @@ export class MailCache {
   ): Promise<Message | null> {
     if (this.closed) return registry.read(messageId, mailboxId);
     const provider = mailboxId ? registry.findProviderForMailbox(mailboxId) : undefined;
+    if (mailboxId && !provider) {
+      return registry.read(messageId, mailboxId);
+    }
     const connectionId = provider?.cacheConnectionId?.() ?? "";
     const credVersion = provider?.cacheVersion?.() ?? "";
     const key = `${ownerKey}::${connectionId}::${mailboxId ?? ""}::${messageId}`;
     const nowMs = this.now().getTime();
 
     const cached = this.readCache.get(key);
-    if (
-      cached &&
-      cached.credVersion === credVersion &&
-      nowMs - cached.cachedAt < this.readCacheTtlMs
-    ) {
+    if (cached) {
+      const allowedProvider = registry.findProviderForMailbox(cached.mailboxId);
+      if (!allowedProvider) {
+        return registry.read(messageId, mailboxId);
+      }
+      const expectedCredVersion = provider ? credVersion : (allowedProvider.cacheVersion?.() ?? "");
+      if (
+        cached.credVersion === expectedCredVersion &&
+        nowMs - cached.cachedAt < this.readCacheTtlMs
+      ) {
+        this.readCache.delete(key);
+        this.readCache.set(key, cached);
+        return { ...cached.message };
+      }
       this.readCache.delete(key);
-      this.readCache.set(key, cached);
-      return { ...cached.message };
-    }
-    if (cached) this.readCache.delete(key);
-
-    const existing = this.inFlightRead.get(key);
-    if (existing) {
-      const result = await existing;
-      return result ? { ...result } : null;
     }
 
-    const gen = connectionId ? this.generationFor(connectionId) : 0;
+    if (connectionId) {
+      const existing = this.inFlightRead.get(key);
+      if (existing) {
+        const result = await existing;
+        if (!result) return null;
+        if (!registry.findProviderForMailbox(result.mailboxId)) {
+          return registry.read(messageId, mailboxId);
+        }
+        return { ...result };
+      }
+    }
+
+    const genSnapshot = new Map<string, number>();
+    if (connectionId) {
+      genSnapshot.set(connectionId, this.generationFor(connectionId));
+    } else {
+      for (const candidate of registry.listProviders()) {
+        const cid = candidate.cacheConnectionId?.();
+        if (cid) genSnapshot.set(cid, this.generationFor(cid));
+      }
+    }
+
     const task = (async () => {
       try {
         const fetched = await registry.read(messageId, mailboxId);
-        if (
-          fetched &&
-          !this.closed &&
-          (!connectionId || gen === this.generationFor(connectionId))
-        ) {
-          const byteEstimate =
-            Buffer.byteLength(fetched.text ?? "", "utf8") +
-            Buffer.byteLength(fetched.rawHtml ?? "", "utf8");
-          if (byteEstimate <= this.readCacheMaxBytes) {
-            this.readCache.delete(key);
-            this.readCache.set(key, {
-              message: fetched,
-              ownerKey,
-              connectionId,
-              mailboxId: fetched.mailboxId,
-              messageId: fetched.id,
-              credVersion,
-              cachedAt: this.now().getTime(),
-            });
-            while (this.readCache.size > this.readCacheMaxEntries) {
-              const oldest = this.readCache.keys().next().value;
-              if (oldest === undefined) break;
-              this.readCache.delete(oldest);
+        if (fetched && !this.closed) {
+          const fetchedProvider = provider ?? registry.findProviderForMailbox(fetched.mailboxId);
+          const fetchedConnectionId = fetchedProvider?.cacheConnectionId?.() ?? "";
+          const fetchedCredVersion = fetchedProvider?.cacheVersion?.() ?? "";
+          const genUnchanged =
+            !fetchedConnectionId ||
+            (genSnapshot.get(fetchedConnectionId) ?? 0) === this.generationFor(fetchedConnectionId);
+          if (genUnchanged) {
+            const byteEstimate =
+              Buffer.byteLength(fetched.text ?? "", "utf8") +
+              Buffer.byteLength(fetched.rawHtml ?? "", "utf8");
+            if (byteEstimate <= this.readCacheMaxBytes) {
+              this.readCache.delete(key);
+              this.readCache.set(key, {
+                message: fetched,
+                ownerKey,
+                connectionId: fetchedConnectionId,
+                mailboxId: fetched.mailboxId,
+                messageId: fetched.id,
+                credVersion: fetchedCredVersion,
+                cachedAt: this.now().getTime(),
+              });
+              while (this.readCache.size > this.readCacheMaxEntries) {
+                const oldest = this.readCache.keys().next().value;
+                if (oldest === undefined) break;
+                this.readCache.delete(oldest);
+              }
             }
           }
         }
         return fetched;
       } finally {
-        this.inFlightRead.delete(key);
+        if (connectionId) this.inFlightRead.delete(key);
       }
     })();
 
-    this.inFlightRead.set(key, task);
+    if (connectionId) {
+      this.inFlightRead.set(key, task);
+    }
     const result = await task;
     return result ? { ...result } : null;
   }
@@ -957,30 +992,51 @@ export class MailCache {
     messageId: string,
     mailboxId?: string,
   ): Promise<MessageSummary[]> {
-    if (!this.closed) {
-      const target = (
-        mailboxId
-          ? this.db
+    const mailboxProvider = mailboxId ? registry.findProviderForMailbox(mailboxId) : undefined;
+    if (!this.closed && (!mailboxId || mailboxProvider)) {
+      const allowedConnectionIds = new Set(
+        registry
+          .listProviders()
+          .map((provider) => provider.cacheConnectionId?.())
+          .filter((id): id is string => Boolean(id)),
+      );
+      const mailboxConnectionId = mailboxProvider?.cacheConnectionId?.();
+      const target = mailboxId
+        ? (this.db
+            .prepare(
+              "SELECT connection_id, conversation_id FROM cached_messages WHERE owner_key = ? AND mailbox_id = ? AND message_id = ? LIMIT 1",
+            )
+            .get(ownerKey, mailboxId, messageId) as
+            | { connection_id: string; conversation_id: string | null }
+            | undefined)
+        : (
+            this.db
               .prepare(
-                "SELECT connection_id, conversation_id FROM cached_messages WHERE owner_key = ? AND mailbox_id = ? AND message_id = ? LIMIT 1",
+                "SELECT connection_id, conversation_id FROM cached_messages WHERE owner_key = ? AND message_id = ?",
               )
-              .get(ownerKey, mailboxId, messageId)
-          : this.db
-              .prepare(
-                "SELECT connection_id, conversation_id FROM cached_messages WHERE owner_key = ? AND message_id = ? LIMIT 1",
-              )
-              .get(ownerKey, messageId)
-      ) as { connection_id: string; conversation_id: string | null } | undefined;
+              .all(ownerKey, messageId) as Array<{
+              connection_id: string;
+              conversation_id: string | null;
+            }>
+          ).find((row) => allowedConnectionIds.has(row.connection_id));
 
-      if (target?.conversation_id) {
-        const rows = this.db
-          .prepare(
-            `SELECT message_id, mailbox_id, subject, sender, received_at, received_ms, labels_json, unread, starred, conversation_id, attachments_json
-             FROM cached_messages
-             WHERE owner_key = ? AND connection_id = ? AND conversation_id = ?
-             ORDER BY received_ms ASC`,
-          )
-          .all(ownerKey, target.connection_id, target.conversation_id) as CachedMessageRow[];
+      if (
+        target?.conversation_id &&
+        allowedConnectionIds.has(target.connection_id) &&
+        (!mailboxConnectionId || target.connection_id === mailboxConnectionId)
+      ) {
+        const rows = (
+          this.db
+            .prepare(
+              `SELECT connection_id, message_id, mailbox_id, subject, sender, received_at, received_ms, labels_json, unread, starred, conversation_id, attachments_json
+               FROM cached_messages
+               WHERE owner_key = ? AND connection_id = ? AND conversation_id = ?
+               ORDER BY received_ms ASC`,
+            )
+            .all(ownerKey, target.connection_id, target.conversation_id) as Array<
+            CachedMessageRow & { connection_id: string }
+          >
+        ).filter((row) => allowedConnectionIds.has(row.connection_id));
         if (rows.length > 0) {
           const seen = new Set<string>();
           return rows
@@ -1067,9 +1123,15 @@ export class MailCache {
   }
 
   invalidateConnection(connectionId: string): void {
-    this.generations.set(connectionId, (this.generations.get(connectionId) ?? 0) + 1);
+    this.generations.set(connectionId, this.generationFor(connectionId) + 1);
     for (const [key, entry] of this.readCache) {
-      if (entry.connectionId === connectionId) this.readCache.delete(key);
+      if (
+        entry.connectionId === connectionId ||
+        (entry.connectionId === "" &&
+          (entry.mailboxId === connectionId || entry.mailboxId.startsWith(`${connectionId}-`)))
+      ) {
+        this.readCache.delete(key);
+      }
     }
     if (this.closed) return;
     const tx = this.db.transaction(() => {
@@ -1082,6 +1144,34 @@ export class MailCache {
       this.db
         .prepare("DELETE FROM sync_state WHERE connection_id = ?")
         .run(connectionId);
+    });
+    tx();
+  }
+
+  invalidateUserConnection(ownerKey: string, connectionId: string): void {
+    this.generations.set(connectionId, this.generationFor(connectionId) + 1);
+    for (const [key, entry] of this.readCache) {
+      if (entry.ownerKey !== ownerKey) continue;
+      if (
+        entry.connectionId === connectionId ||
+        entry.connectionId === "" ||
+        entry.mailboxId === connectionId ||
+        entry.mailboxId.startsWith(`${connectionId}-`)
+      ) {
+        this.readCache.delete(key);
+      }
+    }
+    if (this.closed) return;
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare("DELETE FROM cached_mailboxes WHERE owner_key = ? AND connection_id = ?")
+        .run(ownerKey, connectionId);
+      this.db
+        .prepare("DELETE FROM cached_messages WHERE owner_key = ? AND connection_id = ?")
+        .run(ownerKey, connectionId);
+      this.db
+        .prepare("DELETE FROM sync_state WHERE owner_key = ? AND connection_id = ?")
+        .run(ownerKey, connectionId);
     });
     tx();
   }

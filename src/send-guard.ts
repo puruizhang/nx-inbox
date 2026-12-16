@@ -19,6 +19,7 @@ export type SendGuardStore = {
     now: Date,
   ): void;
   abortSend(owner: string, draftId: string): void;
+  markSendUnknown(owner: string, draftId: string, now: Date): void;
   sentProviderMessageId(owner: string, draftId: string): string | null;
   submissionsSince(owner: string, since: Date): number;
   submissionsSinceMailbox?(mailboxKey: string, since: Date): number;
@@ -44,6 +45,8 @@ export type MailboxQuotaOverride = {
   key: string;
 };
 
+export type ReviewOnTopicResult = boolean | "ok" | "skip" | "off_topic" | "unavailable";
+
 export type SendGuardInput = {
   owner: string;
   actor?: string;
@@ -54,7 +57,8 @@ export type SendGuardInput = {
   allowlist?: AllowlistPolicy;
   mailboxQuota?: MailboxQuotaOverride;
   forceDryRun?: boolean;
-  reviewOnTopic?: () => Promise<boolean>;
+  reviewOnTopic?: () => Promise<ReviewOnTopicResult>;
+  reviewFailOpen?: boolean;
 };
 
 export type SubmitOutcome =
@@ -62,9 +66,90 @@ export type SubmitOutcome =
   | { kind: "sent"; providerMessageId: string }
   | { kind: "already-sent"; providerMessageId: string }
   | { kind: "in-progress" }
+  | { kind: "send-unknown" }
   | { kind: "rejected"; code: string; message: string };
 
 const QUOTA_WINDOW_MS = 60 * 60 * 1000;
+
+const DEFINITE_PRE_SUBMIT_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NONAME",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "EDNS",
+  "ETLS",
+  "EREQUIRETLS",
+  "EAUTH",
+  "EENVELOPE",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+]);
+
+const DEFINITE_PRE_SUBMIT_SMTP_COMMANDS = new Set([
+  "EHLO",
+  "HELO",
+  "STARTTLS",
+  "AUTH",
+  "MAIL FROM",
+  "RCPT TO",
+]);
+
+export function isDefinitePreSubmitError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as {
+    definiteNotSent?: unknown;
+    code?: unknown;
+    originalCode?: unknown;
+    command?: unknown;
+    responseCode?: unknown;
+    cause?: unknown;
+  };
+  if (record.definiteNotSent === true) return true;
+  if (typeof record.code === "string" && DEFINITE_PRE_SUBMIT_CODES.has(record.code)) {
+    return true;
+  }
+  if (
+    typeof record.originalCode === "string" &&
+    DEFINITE_PRE_SUBMIT_CODES.has(record.originalCode)
+  ) {
+    return true;
+  }
+  if (typeof record.command === "string") {
+    const cmd = record.command.toUpperCase();
+    if (DEFINITE_PRE_SUBMIT_SMTP_COMMANDS.has(cmd) || cmd.startsWith("AUTH ")) {
+      return true;
+    }
+  }
+  if (
+    typeof record.responseCode === "number" &&
+    record.responseCode >= 400 &&
+    record.responseCode < 600
+  ) {
+    return true;
+  }
+  if (record.cause && typeof record.cause === "object") {
+    const cause = record.cause as {
+      code?: unknown;
+      originalCode?: unknown;
+      definiteNotSent?: unknown;
+    };
+    if (cause.definiteNotSent === true) return true;
+    if (typeof cause.code === "string" && DEFINITE_PRE_SUBMIT_CODES.has(cause.code)) {
+      return true;
+    }
+    if (
+      typeof cause.originalCode === "string" &&
+      DEFINITE_PRE_SUBMIT_CODES.has(cause.originalCode)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function parseHourlyLimit(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === "") return 20;
@@ -98,6 +183,9 @@ export class SendGuard {
     if (draft.status === "sending") {
       return { kind: "in-progress" };
     }
+    if (draft.status === "send_unknown") {
+      return { kind: "send-unknown" };
+    }
     if (draft.status !== "prepared") {
       return {
         kind: "rejected",
@@ -115,8 +203,19 @@ export class SendGuard {
     if (allowlistCode) {
       return this.reject(actor, draft, allowlistCode, "收件人不在允许名单内，未提交");
     }
-    if (input.reviewOnTopic && !(await input.reviewOnTopic())) {
-      return this.reject(actor, draft, "llm_off_topic", "出站审校认为这封回信答非所问，未提交");
+    if (input.reviewOnTopic) {
+      const verdict = await input.reviewOnTopic();
+      if (verdict === false || verdict === "off_topic") {
+        return this.reject(actor, draft, "llm_off_topic", "出站审校认为这封回信答非所问，未提交");
+      }
+      if (verdict === "unavailable" && !input.reviewFailOpen) {
+        return this.reject(
+          actor,
+          draft,
+          "llm_review_unavailable",
+          "出站审校服务当前不可用，已暂停提交，请稍后重试",
+        );
+      }
     }
     if (this.deps.dryRun() || input.forceDryRun === true) {
       this.audit("send_dry_run", actor, draft, {});
@@ -180,6 +279,9 @@ export class SendGuard {
     if (begin.kind === "in-progress") {
       return { kind: "in-progress" };
     }
+    if (begin.kind === "send-unknown") {
+      return { kind: "send-unknown" };
+    }
     if (begin.kind !== "begin") {
       return {
         kind: "rejected",
@@ -209,27 +311,40 @@ export class SendGuard {
       subject: draft.subject,
       text: draft.text,
       ...(draft.icalendar ? { icalendar: draft.icalendar } : {}),
+      ...(draft.replyToMessageId ? { replyToMessageId: draft.replyToMessageId } : {}),
+      ...(draft.replyInReplyTo ? { inReplyTo: draft.replyInReplyTo } : {}),
+      ...(draft.replyReferences?.length ? { references: draft.replyReferences } : {}),
+      ...(draft.replyThreadId ? { threadId: draft.replyThreadId } : {}),
       ...(attachments.length ? { attachments } : {}),
     };
+    let result: { providerMessageId: string };
     try {
-      const result = await transport(mail);
-      this.deps.store.completeSend(
-        owner,
-        draftId,
-        result.providerMessageId,
-        this.deps.now(),
-      );
-      this.audit("send_submitted", actor, draft, { outcome: "ok" });
-      return { kind: "sent", providerMessageId: result.providerMessageId };
-    } catch {
-      this.deps.store.abortSend(owner, draftId);
-      return this.reject(
-        actor,
-        draft,
-        "send_failed",
-        "SMTP 提交失败，草稿已恢复待确认状态，可以重新确认",
-      );
+      result = await transport(mail);
+    } catch (error) {
+      if (isDefinitePreSubmitError(error)) {
+        this.deps.store.abortSend(owner, draftId);
+        return this.reject(
+          actor,
+          draft,
+          "send_failed",
+          "SMTP 提交失败，草稿已恢复待确认状态，可以重新确认",
+        );
+      }
+      this.deps.store.markSendUnknown(owner, draftId, this.deps.now());
+      this.audit("send_rejected", actor, draft, {
+        outcome: "unknown",
+        reason: "send_outcome_unknown",
+      });
+      return { kind: "send-unknown" };
     }
+    this.deps.store.completeSend(
+      owner,
+      draftId,
+      result.providerMessageId,
+      this.deps.now(),
+    );
+    this.audit("send_submitted", actor, draft, { outcome: "ok" });
+    return { kind: "sent", providerMessageId: result.providerMessageId };
   }
 
   private outboundRule(actor: string, owner: string, draft: DraftSnapshot): SubmitOutcome | null {

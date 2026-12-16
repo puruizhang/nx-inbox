@@ -10,8 +10,11 @@ import {
   SlidingWindowRateLimiter,
   applySecurityHeaders,
   assertSafeMailHost,
+  clientIp,
+  createSafeDnsLookup,
   isCrossSiteMutation,
   readJsonBody,
+  resolveSafeMailHost,
 } from "./security.js";
 
 test("assertSafeMailHost blocks localhost, private IPs, metadata IPs, and DNS rebinding to private IPs", async () => {
@@ -50,6 +53,80 @@ test("assertSafeMailHost blocks localhost, private IPs, metadata IPs, and DNS re
 
   const allowedPrivate = await assertSafeMailHost("10.0.0.5", { allowPrivate: true });
   assert.equal(allowedPrivate, "10.0.0.5");
+
+  await assert.rejects(
+    () =>
+      assertSafeMailHost("unresolvable.example", {
+        lookup: async () => {
+          throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+        },
+      }),
+    (err: unknown) => err instanceof MailHostError && (err as { code: string }).code === "dns_failed",
+  );
+
+  await assert.rejects(
+    () =>
+      assertSafeMailHost("empty-dns.example", {
+        lookup: async () => [],
+      }),
+    (err: unknown) => err instanceof MailHostError && (err as { code: string }).code === "dns_failed",
+  );
+});
+
+test("resolveSafeMailHost and createSafeDnsLookup pin public IPs and block DNS rebinding at socket time", async () => {
+  const resolved = await resolveSafeMailHost("mail.public.example", {
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+  });
+  assert.deepEqual(resolved, {
+    host: "mail.public.example",
+    address: "93.184.216.34",
+    family: 4,
+    servername: "mail.public.example",
+  });
+
+  await assert.rejects(
+    () =>
+      resolveSafeMailHost("mail.test", {
+        lookup: async () => {
+          throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+        },
+      }),
+    (err: unknown) =>
+      err instanceof MailHostError &&
+      err.code === "dns_failed" &&
+      err.definiteNotSent === true,
+  );
+
+  let attempt = 0;
+  const rebindingLookup = createSafeDnsLookup({
+    lookup: async () => {
+      attempt += 1;
+      if (attempt === 1) return [{ address: "93.184.216.34", family: 4 }];
+      return [{ address: "169.254.169.254", family: 4 }];
+    },
+  });
+
+  const first = await new Promise<{ address: string; family: number }>((resolve, reject) => {
+    rebindingLookup("rebind.example", {}, (err, address, family) => {
+      if (err) reject(err);
+      else resolve({ address: String(address), family: Number(family) });
+    });
+  });
+  assert.deepEqual(first, { address: "93.184.216.34", family: 4 });
+
+  await assert.rejects(
+    () =>
+      new Promise((resolve, reject) => {
+        rebindingLookup("rebind.example", { all: true }, (err, addresses) => {
+          if (err) reject(err);
+          else resolve(addresses);
+        });
+      }),
+    (err: unknown) =>
+      err instanceof MailHostError &&
+      err.code === "private_address_blocked" &&
+      err.definiteNotSent === true,
+  );
 });
 
 test("readJsonBody rejects oversized payloads with PayloadTooLargeError", async () => {
@@ -149,4 +226,59 @@ test("sanitizeHtml strips mXSS-prone containers while keeping safe markup", () =
   assert.doesNotMatch(clean, /<script|onerror|<template|<noscript/i);
   assert.match(clean, /<p>Hi<\/p>/);
   assert.match(clean, /<img src="https:\/\/cdn\.example\.com\/a\.png" alt="pic">/);
+});
+
+test("clientIp ignores spoofed proxy headers unless NX_INBOX_TRUST_PROXY=true", () => {
+  const prev = process.env.NX_INBOX_TRUST_PROXY;
+  try {
+    delete process.env.NX_INBOX_TRUST_PROXY;
+    const req = {
+      headers: {
+        "x-forwarded-for": "203.0.113.9, 10.0.0.1",
+        "x-real-ip": "203.0.113.10",
+      },
+      socket: { remoteAddress: "198.51.100.7" },
+    } as unknown as IncomingMessage;
+    assert.equal(clientIp(req), "198.51.100.7");
+
+    process.env.NX_INBOX_TRUST_PROXY = "true";
+    assert.equal(clientIp(req), "203.0.113.9");
+  } finally {
+    if (prev === undefined) delete process.env.NX_INBOX_TRUST_PROXY;
+    else process.env.NX_INBOX_TRUST_PROXY = prev;
+  }
+});
+
+test("isCrossSiteMutation ignores x-forwarded-host unless NX_INBOX_TRUST_PROXY=true", () => {
+  const prev = process.env.NX_INBOX_TRUST_PROXY;
+  try {
+    delete process.env.NX_INBOX_TRUST_PROXY;
+    const spoofed = {
+      method: "POST",
+      headers: {
+        cookie: "nx_inbox_session=abc",
+        host: "inbox.example.com",
+        "x-forwarded-host": "evil.example.net",
+        origin: "https://evil.example.net",
+      },
+    } as unknown as IncomingMessage;
+    assert.equal(isCrossSiteMutation(spoofed), true);
+
+    const trusted = {
+      method: "POST",
+      headers: {
+        cookie: "nx_inbox_session=abc",
+        host: "127.0.0.1:8000",
+        "x-forwarded-host": "inbox.example.com",
+        origin: "https://inbox.example.com",
+      },
+    } as unknown as IncomingMessage;
+    assert.equal(isCrossSiteMutation(trusted), true);
+
+    process.env.NX_INBOX_TRUST_PROXY = "true";
+    assert.equal(isCrossSiteMutation(trusted), false);
+  } finally {
+    if (prev === undefined) delete process.env.NX_INBOX_TRUST_PROXY;
+    else process.env.NX_INBOX_TRUST_PROXY = prev;
+  }
 });

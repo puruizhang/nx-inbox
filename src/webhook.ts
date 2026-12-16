@@ -1,6 +1,8 @@
 import { createHmac, randomUUID } from "node:crypto";
+import type { LookupAddress, LookupOptions } from "node:dns";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { request as httpsRequest } from "node:https";
+import { isIP, type LookupFunction } from "node:net";
 
 export const WEBHOOK_EVENTS = [
   "mail.received",
@@ -206,10 +208,15 @@ export function isBlockedIpAddress(address: string): boolean {
   return true;
 }
 
-export async function assertSafeWebhookUrl(
+export type ResolvedWebhookUrl = {
+  url: URL;
+  addresses: Array<{ address: string; family: number }>;
+};
+
+export async function resolveSafeWebhookUrl(
   rawUrl: string,
   options: { lookup?: DnsLookupFn } = {},
-): Promise<URL> {
+): Promise<ResolvedWebhookUrl> {
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2048 || /[\r\n\0]/.test(trimmed)) {
     throw new WebhookUrlError("invalid_url", "Webhook 地址格式无效");
@@ -231,11 +238,12 @@ export async function assertSafeWebhookUrl(
     throw new WebhookUrlError("private_address_blocked", "Webhook 仅允许公网地址，不能指向本机或内网");
   }
   const bareHost = hostname.replace(/^\[|\]$/g, "");
-  if (isIP(bareHost)) {
+  const ipVersion = isIP(bareHost);
+  if (ipVersion !== 0) {
     if (isBlockedIpAddress(bareHost)) {
       throw new WebhookUrlError("private_address_blocked", "Webhook 仅允许公网地址，不能指向本机或内网");
     }
-    return parsed;
+    return { url: parsed, addresses: [{ address: bareHost, family: ipVersion }] };
   }
   const lookupFn = options.lookup ?? defaultLookup;
   let records: Array<{ address: string; family: number }>;
@@ -252,7 +260,14 @@ export async function assertSafeWebhookUrl(
       throw new WebhookUrlError("private_address_blocked", "Webhook 域名解析到私网或保留地址，已拦截");
     }
   }
-  return parsed;
+  return { url: parsed, addresses: records };
+}
+
+export async function assertSafeWebhookUrl(
+  rawUrl: string,
+  options: { lookup?: DnsLookupFn } = {},
+): Promise<URL> {
+  return (await resolveSafeWebhookUrl(rawUrl, options)).url;
 }
 
 export function webhookConfig(): { url: string; secret: string } | null {
@@ -337,6 +352,66 @@ export type DeliverOptions = {
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+function pinnedLookup(addresses: Array<{ address: string; family: number }>): LookupFunction {
+  return (_hostname, lookupOptions, callback) => {
+    const opts: LookupOptions =
+      typeof lookupOptions === "number"
+        ? { family: lookupOptions }
+        : (lookupOptions ?? {});
+    const family = typeof opts.family === "number" && (opts.family === 4 || opts.family === 6)
+      ? opts.family
+      : 0;
+    const filtered = family ? addresses.filter((record) => record.family === family) : addresses;
+    if (!filtered.length) {
+      callback(Object.assign(new Error("no matching resolved address"), { code: "ENOTFOUND" }), "", 4);
+      return;
+    }
+    if (opts.all) {
+      callback(
+        null,
+        filtered.map((record) => ({ address: record.address, family: record.family })) as LookupAddress[],
+      );
+    } else {
+      callback(null, filtered[0].address, filtered[0].family);
+    }
+  };
+}
+
+export function postPinnedWebhook(
+  url: URL,
+  addresses: Array<{ address: string; family: number }>,
+  headers: Record<string, string>,
+  body: string,
+  timeoutMs: number,
+): Promise<{ status: number }> {
+  return new Promise((resolve, reject) => {
+    const bareHost = url.hostname.replace(/^\[|\]$/g, "");
+    const req = httpsRequest(
+      {
+        protocol: url.protocol,
+        hostname: bareHost,
+        port: url.port ? Number(url.port) : 443,
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers: {
+          ...headers,
+          host: url.host,
+          "content-length": String(Buffer.byteLength(body, "utf8")),
+        },
+        ...(isIP(bareHost) === 0 ? { servername: bareHost } : {}),
+        lookup: pinnedLookup(addresses),
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+      (res) => {
+        res.resume();
+        resolve({ status: res.statusCode ?? 0 });
+      },
+    );
+    req.on("error", (err) => reject(err));
+    req.end(body, "utf8");
+  });
+}
+
 export async function deliverSignedWebhook(
   target: { url: string; secret: string },
   event: WebhookDeliveryEventName,
@@ -346,7 +421,7 @@ export async function deliverSignedWebhook(
   const startedAt = Date.now();
   const deliveryId = `whd_${randomUUID()}`;
   const now = options.now ?? (() => new Date());
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const customFetch = options.fetchImpl;
   const retryDelays = options.retryDelaysMs ?? [0, 5000, 20000];
   const timeoutMs = options.timeoutMs ?? 8000;
   const sleep = options.sleep ?? defaultSleep;
@@ -360,9 +435,10 @@ export async function deliverSignedWebhook(
     if (waitMs > 0) await sleep(waitMs);
     attempts += 1;
 
+    let resolved: ResolvedWebhookUrl | null = null;
     if (!options.skipUrlValidation) {
       try {
-        await assertSafeWebhookUrl(target.url, { lookup: options.lookup });
+        resolved = await resolveSafeWebhookUrl(target.url, { lookup: options.lookup });
       } catch (error) {
         lastError = error instanceof WebhookUrlError ? error.code : "invalid_url";
         return {
@@ -378,20 +454,24 @@ export async function deliverSignedWebhook(
 
     const timestamp = String(Math.floor(now().getTime() / 1000));
     const signature = signWebhook(target.secret, timestamp, body);
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "x-nx-inbox-event": event,
+      "x-nx-inbox-delivery": deliveryId,
+      "x-nx-inbox-timestamp": timestamp,
+      "x-nx-inbox-signature": `v1=${signature}`,
+    };
     try {
-      const response = await fetchImpl(target.url, {
-        method: "POST",
-        redirect: "manual",
-        headers: {
-          "content-type": "application/json",
-          "x-nx-inbox-event": event,
-          "x-nx-inbox-delivery": deliveryId,
-          "x-nx-inbox-timestamp": timestamp,
-          "x-nx-inbox-signature": `v1=${signature}`,
-        },
-        body,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      const response =
+        !customFetch && resolved
+          ? await postPinnedWebhook(resolved.url, resolved.addresses, headers, body, timeoutMs)
+          : await (customFetch ?? fetch)(target.url, {
+              method: "POST",
+              redirect: "manual",
+              headers,
+              body,
+              signal: AbortSignal.timeout(timeoutMs),
+            });
       lastStatus = response.status;
       if (response.status >= 200 && response.status < 300) {
         return {
@@ -446,21 +526,38 @@ export async function deliverSignedWebhook(
 
 export async function emitWebhook(
   event: WebhookEvent,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
+  options: { lookup?: DnsLookupFn } = {},
 ): Promise<void> {
   const config = webhookConfig();
   if (!config) return;
+  const allowPrivate =
+    (process.env.NX_INBOX_ALLOW_PRIVATE_WEBHOOKS ?? "").trim().toLowerCase() === "true";
+  let resolved: ResolvedWebhookUrl | null = null;
+  if (!allowPrivate) {
+    try {
+      resolved = await resolveSafeWebhookUrl(config.url, { lookup: options.lookup });
+    } catch {
+      return;
+    }
+  }
   const body = webhookBody(event);
   const timestamp = String(Math.floor(Date.parse(event.at) / 1000) || Math.floor(Date.now() / 1000));
   const signature = signWebhook(config.secret, timestamp, body);
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-nx-inbox-timestamp": timestamp,
+    "x-nx-inbox-signature": `v1=${signature}`,
+  };
   try {
-    await fetchImpl(config.url, {
+    if (!fetchImpl && resolved) {
+      await postPinnedWebhook(resolved.url, resolved.addresses, headers, body, 3000);
+      return;
+    }
+    await (fetchImpl ?? fetch)(config.url, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-nx-inbox-timestamp": timestamp,
-        "x-nx-inbox-signature": `v1=${signature}`,
-      },
+      redirect: "manual",
+      headers,
       body,
       signal: AbortSignal.timeout(3000),
     });

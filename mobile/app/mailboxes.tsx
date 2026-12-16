@@ -35,6 +35,8 @@ interface UnifiedConnection {
   enabled: boolean;
   lastError?: string | null;
   smtpConfigured?: boolean;
+  signature?: string;
+  signatureEnabled?: boolean;
 }
 
 const OAUTH_REDIRECT_URI = "nxinbox://oauth-complete";
@@ -60,6 +62,11 @@ export default function MailboxesScreen() {
   const [oauthBusyProvider, setOauthBusyProvider] = useState<OAuthProviderKey | null>(null);
   const [oauthError, setOauthError] = useState("");
   const [busyConnId, setBusyConnId] = useState<string | null>(null);
+  const [editingSigConnId, setEditingSigConnId] = useState<string | null>(null);
+  const [sigDraftText, setSigDraftText] = useState("");
+  const [sigDraftEnabled, setSigDraftEnabled] = useState(true);
+  const [sigSaving, setSigSaving] = useState(false);
+  const [sigError, setSigError] = useState("");
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -99,6 +106,8 @@ export default function MailboxesScreen() {
       enabled: m.enabled,
       lastError: m.lastError,
       smtpConfigured: m.smtpConfigured,
+      signature: m.signature,
+      signatureEnabled: m.signatureEnabled,
     }));
     const oauthRows: UnifiedConnection[] = data.oauth.map((o) => ({
       id: o.id,
@@ -109,6 +118,8 @@ export default function MailboxesScreen() {
       status: o.status,
       enabled: o.enabled,
       lastError: o.lastError,
+      signature: o.signature,
+      signatureEnabled: o.signatureEnabled,
     }));
     return [...imapRows, ...oauthRows];
   }, [connectionsQuery.data]);
@@ -169,6 +180,10 @@ export default function MailboxesScreen() {
               setBusyConnId(conn.id);
               try {
                 await mobileApi.deleteConnection(activeInstance.id, conn.id);
+                if (editingSigConnId === conn.id) {
+                  setEditingSigConnId(null);
+                  setSigError("");
+                }
                 await refreshAllMailboxQueries();
                 showToast(`已移除 ${conn.address}`);
               } catch (err) {
@@ -181,6 +196,45 @@ export default function MailboxesScreen() {
         },
       ],
     );
+  };
+
+  const handleToggleSignatureEditor = (conn: UnifiedConnection) => {
+    if (sigSaving) return;
+    if (editingSigConnId === conn.id) {
+      setEditingSigConnId(null);
+      setSigError("");
+      return;
+    }
+    setEditingSigConnId(conn.id);
+    setSigDraftText(conn.signature ?? "");
+    setSigDraftEnabled(conn.signatureEnabled !== false);
+    setSigError("");
+  };
+
+  const handleSaveSignature = async (conn: UnifiedConnection) => {
+    if (!activeInstance || sigSaving) return;
+    setSigError("");
+    setSigSaving(true);
+    try {
+      const updated = await mobileApi.setMailboxSignature(activeInstance.id, conn.id, {
+        signature: sigDraftText,
+        enabled: sigDraftEnabled,
+      });
+      await refreshAllMailboxQueries();
+      setEditingSigConnId(null);
+      const hasText = Boolean(updated.signature.trim());
+      showToast(
+        !hasText
+          ? `已清空 ${conn.address} 签名`
+          : updated.signatureEnabled
+            ? `已保存 ${conn.address} 签名`
+            : `已保存 ${conn.address} 签名（当前已停用）`,
+      );
+    } catch (err) {
+      setSigError(err instanceof Error ? err.message : "保存签名失败，请稍后重试");
+    } finally {
+      setSigSaving(false);
+    }
   };
 
   const handleStartPkceOAuth = async (provider: OAuthProviderKey) => {
@@ -386,6 +440,9 @@ export default function MailboxesScreen() {
                 {unifiedConnections.map((conn) => {
                   const dotColor = statusDotColor(conn.status, conn.enabled);
                   const isBusy = busyConnId === conn.id;
+                  const hasSignature = Boolean(conn.signature?.trim());
+                  const signatureEnabled = conn.signatureEnabled !== false;
+                  const isEditingSig = editingSigConnId === conn.id;
                   const reauthProvider: OAuthProviderKey | null =
                     conn.kind === "oauth"
                       ? conn.provider === "google"
@@ -436,6 +493,16 @@ export default function MailboxesScreen() {
                                 · {conn.smtpConfigured ? "SMTP 已配" : "仅收信"}
                               </Text>
                             ) : null}
+                            {hasSignature ? (
+                              <Text
+                                style={[
+                                  styles.connStatusText,
+                                  { color: signatureEnabled ? palette.accentInk : palette.muted },
+                                ]}
+                              >
+                                · {signatureEnabled ? "已配签名" : "签名已停用"}
+                              </Text>
+                            ) : null}
                           </View>
                         </View>
                         <Switch
@@ -453,30 +520,61 @@ export default function MailboxesScreen() {
                       ) : null}
 
                       <View style={styles.connActions}>
-                        {conn.status === "needs_reauth" && reauthProvider ? (
+                        <View style={styles.connActionsLeft}>
                           <Pressable
                             accessibilityRole="button"
-                            disabled={Boolean(oauthBusyProvider)}
-                            onPress={() => void handleStartPkceOAuth(reauthProvider)}
+                            disabled={isBusy || sigSaving}
+                            onPress={() => handleToggleSignatureEditor(conn)}
                             style={[
-                              styles.reauthBtn,
+                              styles.sigBtn,
                               {
-                                backgroundColor: palette.warnBg,
-                                borderColor: palette.warnBorder,
+                                backgroundColor: isEditingSig
+                                  ? palette.accentSelected
+                                  : palette.btnSecondaryBg,
+                                borderColor: isEditingSig
+                                  ? palette.accentBorder
+                                  : palette.btnSecondaryBorder,
                               },
                             ]}
                           >
-                            <Text style={[styles.reauthText, { color: palette.warn }]}>
-                              重新授权
+                            <Text
+                              style={[
+                                styles.sigBtnText,
+                                { color: isEditingSig ? palette.accentInk : palette.btnSecondaryFg },
+                              ]}
+                            >
+                              {hasSignature ? "编辑签名" : "配置签名"}
                             </Text>
+                            <AppIcon
+                              name={isEditingSig ? "chevron-up" : "chevron-down"}
+                              size={13}
+                              color={isEditingSig ? palette.accentInk : palette.btnSecondaryFg}
+                            />
                           </Pressable>
-                        ) : (
-                          <View style={styles.flex} />
-                        )}
+
+                          {conn.status === "needs_reauth" && reauthProvider ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={Boolean(oauthBusyProvider)}
+                              onPress={() => void handleStartPkceOAuth(reauthProvider)}
+                              style={[
+                                styles.reauthBtn,
+                                {
+                                  backgroundColor: palette.warnBg,
+                                  borderColor: palette.warnBorder,
+                                },
+                              ]}
+                            >
+                              <Text style={[styles.reauthText, { color: palette.warn }]}>
+                                重新授权
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
 
                         <Pressable
                           accessibilityRole="button"
-                          disabled={isBusy}
+                          disabled={isBusy || (sigSaving && isEditingSig)}
                           onPress={() => handleDeleteConnection(conn)}
                           style={[
                             styles.delBtn,
@@ -495,6 +593,114 @@ export default function MailboxesScreen() {
                           )}
                         </Pressable>
                       </View>
+
+                      {isEditingSig ? (
+                        <View
+                          style={[
+                            styles.sigEditorBox,
+                            {
+                              backgroundColor: palette.card,
+                              borderColor: palette.layoutBorder,
+                            },
+                          ]}
+                        >
+                          <View style={styles.sigSwitchRow}>
+                            <View style={styles.flex}>
+                              <Text style={[styles.sigSwitchLabel, { color: palette.ink }]}>
+                                默认附加到本邮箱草稿
+                              </Text>
+                              <Text style={[styles.sigHintText, { color: palette.muted }]}>
+                                写信或回复时默认附在本次正文末尾
+                              </Text>
+                            </View>
+                            <Switch
+                              value={sigDraftEnabled}
+                              disabled={sigSaving}
+                              onValueChange={setSigDraftEnabled}
+                              trackColor={{ false: palette.uiBorder, true: palette.accent }}
+                            />
+                          </View>
+
+                          <TextInput
+                            value={sigDraftText}
+                            onChangeText={setSigDraftText}
+                            editable={!sigSaving}
+                            multiline
+                            maxLength={2000}
+                            textAlignVertical="top"
+                            placeholder="输入本邮箱签名，回复时放在本次正文末尾"
+                            placeholderTextColor={palette.disabledFg}
+                            style={[
+                              styles.sigInput,
+                              {
+                                color: palette.ink,
+                                backgroundColor: palette.surfaceSubtle,
+                                borderColor: palette.layoutBorder,
+                              },
+                            ]}
+                          />
+
+                          <View style={styles.sigMetaFooter}>
+                            <Text style={[styles.sigCharCount, { color: palette.muted }]}>
+                              {sigDraftText.length} / 2000
+                            </Text>
+                          </View>
+
+                          {sigError ? (
+                            <View
+                              style={[
+                                styles.errBanner,
+                                { backgroundColor: palette.dangerBg, borderColor: palette.dangerBorder },
+                              ]}
+                            >
+                              <Text style={[styles.errBannerText, { color: palette.danger }]}>
+                                {sigError}
+                              </Text>
+                            </View>
+                          ) : null}
+
+                          <View style={styles.sigFooterBtns}>
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={sigSaving}
+                              onPress={() => {
+                                setEditingSigConnId(null);
+                                setSigError("");
+                              }}
+                              style={[
+                                styles.sigCancelBtn,
+                                {
+                                  backgroundColor: palette.btnSecondaryBg,
+                                  borderColor: palette.btnSecondaryBorder,
+                                },
+                              ]}
+                            >
+                              <Text style={[styles.sigCancelText, { color: palette.btnSecondaryFg }]}>
+                                取消
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={sigSaving}
+                              onPress={() => void handleSaveSignature(conn)}
+                              style={[
+                                styles.sigSaveBtn,
+                                {
+                                  backgroundColor: sigSaving ? palette.disabledBg : palette.accent,
+                                },
+                              ]}
+                            >
+                              {sigSaving ? (
+                                <ActivityIndicator size="small" color={palette.accentPrimaryFg} />
+                              ) : (
+                                <Text style={[styles.sigSaveText, { color: palette.accentPrimaryFg }]}>
+                                  保存签名
+                                </Text>
+                              )}
+                            </Pressable>
+                          </View>
+                        </View>
+                      ) : null}
                     </View>
                   );
                 })}
@@ -913,9 +1119,96 @@ const styles = StyleSheet.create({
   },
   connActions: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+  },
+  connActionsLeft: {
+    flex: 1,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  sigBtn: {
+    minHeight: 34,
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  sigBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  sigEditorBox: {
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    padding: 10,
+    gap: 8,
+    marginTop: 2,
+  },
+  sigSwitchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  sigSwitchLabel: {
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  sigHintText: {
+    fontSize: 11,
+    marginTop: 2,
+  },
+  sigInput: {
+    minHeight: 88,
+    maxHeight: 160,
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  sigMetaFooter: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+  },
+  sigCharCount: {
+    fontSize: 11,
+    fontFamily: MONO_FONT,
+  },
+  sigFooterBtns: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    gap: 8,
+  },
+  sigCancelBtn: {
+    minHeight: 36,
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sigCancelText: {
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  sigSaveBtn: {
+    minHeight: 36,
+    borderRadius: RADIUS.sm,
+    paddingHorizontal: 16,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sigSaveText: {
+    fontSize: 13,
+    fontWeight: "800",
   },
   reauthBtn: {
     minHeight: 34,

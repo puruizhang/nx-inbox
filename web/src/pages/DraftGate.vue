@@ -19,9 +19,11 @@ const toast = ref("");
 const lastDryRun = ref(false);
 const sentMailboxId = ref("");
 const missingSend = ref(false);
+const canConfirm = ref(true);
 const STATUS_LABELS: Record<string, string> = {
   prepared: "待确认",
   sending: "提交中",
+  send_unknown: "结果未知",
   sent: "已发送",
   rejected: "已废弃",
   expired: "已过期",
@@ -29,6 +31,7 @@ const STATUS_LABELS: Record<string, string> = {
 const isPrepared = computed(() => draft.value?.status === "prepared");
 const isSent = computed(() => draft.value?.status === "sent");
 const isSending = computed(() => draft.value?.status === "sending");
+const isSendUnknown = computed(() => draft.value?.status === "send_unknown");
 const statusLabel = computed(() =>
   draft.value ? STATUS_LABELS[draft.value.status] ?? draft.value.status : "",
 );
@@ -38,6 +41,8 @@ const statusTone = computed(() => {
       return "tone-emerald";
     case "sending":
       return "tone-sky";
+    case "send_unknown":
+      return "tone-rose";
     case "rejected":
       return "tone-rose";
     case "expired":
@@ -56,6 +61,14 @@ const FAILURES: Record<string, string> = {
   duplicate: "与短时间内已发送的邮件完全相同，未提交",
   claimed_attachment: "正文写了附件但没有附件，未提交",
   mailbox_forbidden: "你没有确认这只邮箱的权限",
+  session_required: "发送需要使用你的网页登录会话，请重新登录后再试",
+  draft_not_sendable: "草稿当前状态不可发送，已同步最新状态",
+  send_in_progress: "这封邮件正在提交发送中，请稍后刷新，不要重复提交",
+  recipient_not_allowlisted: "收件人不在管理员允许的发送名单内，未提交",
+  llm_off_topic: "内容安全复核未通过（疑偏离预期主题），未提交",
+  llm_review_unavailable: "内容安全复核服务暂不可用，请稍后重试",
+  infected_attachment: "检测到恶意软件附件，已拦截发送",
+  send_outcome_unknown: "上游投递结果未知，已锁定防重发，请先到已发送文件夹核对后再决定是否重新起草",
 };
 function failureText(exception: Error & { payload?: { error?: string; message?: string } }): string {
   const code = exception.payload?.error ?? "";
@@ -74,23 +87,28 @@ const REASONS = [
 async function load() {
   loading.value = true;
   error.value = "";
+  missingSend.value = false;
   try {
-    const result = await api<{ draft: Draft; quota?: Quota; ruleWarnings?: RuleWarning[] }>(
-      `/api/mail/drafts/${encodeURIComponent(String(route.params.draftId))}`,
-    );
+    const result = await api<{
+      draft: Draft;
+      quota?: Quota;
+      ruleWarnings?: RuleWarning[];
+      canConfirm?: boolean;
+    }>(`/api/mail/drafts/${encodeURIComponent(String(route.params.draftId))}`);
     draft.value = result.draft;
     quota.value = result.quota ?? null;
     warnings.value = result.ruleWarnings ?? [];
+    canConfirm.value = result.canConfirm !== false;
   } catch (exception) {
-    const ex = exception as Error & { status?: number };
-    error.value = ex.message;
-    missingSend.value = ex.status === 403;
+    const ex = exception as Error & { status?: number; payload?: { error?: string } };
+    missingSend.value = ex.status === 401;
+    error.value = failureText(ex);
   } finally {
     loading.value = false;
   }
 }
 async function send() {
-  if (!confirmed.value || !draft.value || sending.value) return;
+  if (!confirmed.value || !draft.value || sending.value || !canConfirm.value) return;
   error.value = "";
   toast.value = "";
   lastDryRun.value = false;
@@ -99,7 +117,6 @@ async function send() {
     const result = await api<{ dryRun: boolean; sent: boolean; sentMailboxId?: string }>(
       `/api/mail/drafts/${encodeURIComponent(String(route.params.draftId))}/send`,
       { method: "POST", body: sendPayload() },
-      true,
     );
     lastDryRun.value = result.dryRun;
     toast.value = result.dryRun ? "dry-run 已模拟" : "已提交发送";
@@ -108,10 +125,17 @@ async function send() {
     await load();
   } catch (exception) {
     const ex = exception as Error & { status?: number; payload?: { error?: string } };
-    missingSend.value = ex.status === 401 || ex.status === 403;
-    error.value = missingSend.value
-      ? "发送使用你的登录会话，请先登录本人账号再回到确认页。"
-      : failureText(ex);
+    const code = ex.payload?.error ?? "";
+    missingSend.value = ex.status === 401;
+    const failureMessage =
+      ex.status === 401
+        ? "发送使用你的登录会话，请先登录本人账号再回到确认页。"
+        : failureText(ex);
+    if (ex.status === 409 || code === "draft_not_sendable") {
+      confirmed.value = false;
+      await load();
+    }
+    error.value = failureMessage;
   } finally {
     sending.value = false;
   }
@@ -137,16 +161,23 @@ async function rejectHeld() {
   }
 }
 async function discard() {
+  if (sending.value) return;
+  error.value = "";
   if (draft.value && draft.value.status === "prepared") {
+    sending.value = true;
     try {
       await api(
         `/api/mail/drafts/${encodeURIComponent(draft.value.id)}/reject`,
         { method: "POST", body: JSON.stringify({}) },
       );
-    } catch {
+    } catch (exception) {
+      error.value = (exception as Error).message || "废弃失败，请稍后重试";
+      return;
+    } finally {
+      sending.value = false;
     }
   }
-  router.push(approval.value ? "/mail/approvals" : "/mail");
+  await router.push(approval.value ? "/mail/approvals" : "/mail");
 }
 onMounted(load);
 </script>
@@ -164,6 +195,10 @@ onMounted(load);
   <div v-else-if="isSending" class="banner-info" role="status">
     <AppIcon name="clock" />
     <span><b>这封邮件正在提交发送</b>系统正在投递中，请稍后刷新状态，不要重复提交。</span>
+  </div>
+  <div v-else-if="isSendUnknown" class="banner-danger" role="status">
+    <AppIcon name="warning" />
+    <span><b>上游投递结果未知，已锁定防重发</b>请先前往已发送文件夹核对是否已送达，再决定是否重新起草。</span>
   </div>
   <div v-else-if="!draft || isPrepared" class="banner-danger">
     <AppIcon name="warning" />
@@ -244,21 +279,27 @@ onMounted(load);
     {{ error }} <button class="text-button" @click="load">重试读取</button>
   </p>
   <div class="gate-confirm-dock" :class="{ 'is-prepared': draft && isPrepared }">
-    <label v-if="draft && isPrepared" class="confirm"
-      ><input v-model="confirmed" type="checkbox" />
-      我已核对收件人与正文，确认发出</label
-    >
-    <label v-if="draft && isPrepared" class="confirm"
-      ><input v-model="onceDryRun" type="checkbox" />
-      本次只做 dry-run，不改变全局开关</label
-    >
-    <label v-if="approval && draft && isPrepared" class="stack-field"
+    <div v-if="draft && isPrepared && !canConfirm" class="banner-info" role="status">
+      <AppIcon name="lock" />
+      <span><b>无发信确认权限</b>你没有该邮箱的发信确认权限，请等待具备确认权限的审批人审核发送。</span>
+    </div>
+    <template v-if="canConfirm">
+      <label v-if="draft && isPrepared" class="confirm"
+        ><input v-model="confirmed" type="checkbox" />
+        我已核对收件人与正文，确认发出</label
+      >
+      <label v-if="draft && isPrepared" class="confirm"
+        ><input v-model="onceDryRun" type="checkbox" />
+        本次只做 dry-run，不改变全局开关</label
+      >
+    </template>
+    <label v-if="approval && draft && isPrepared && canConfirm" class="stack-field"
       >拒绝原因码
       <select v-model="reason">
         <option v-for="item in REASONS" :key="item.value" :value="item.value">{{ item.label }}</option>
       </select>
     </label>
-    <p v-if="draft && isPrepared" class="send-hint">
+    <p v-if="draft && isPrepared && canConfirm" class="send-hint">
       {{
         missingSend
           ? "请先用本人账号登录，再回到确认页发送。"
@@ -281,9 +322,9 @@ onMounted(load);
       </template>
       <template v-else-if="draft && isPrepared">
         <button v-if="approval" class="secondary" @click="router.push('/mail/approvals')">返回</button>
-        <button v-if="!approval" class="danger" @click="discard">废弃</button>
+        <button v-if="!approval" class="danger" :disabled="sending" @click="discard">废弃</button>
         <button
-          v-if="approval"
+          v-if="approval && canConfirm"
           class="danger"
           :disabled="sending"
           @click="rejectHeld"
@@ -291,6 +332,7 @@ onMounted(load);
           拒绝
         </button>
         <button
+          v-if="canConfirm"
           class="primary"
           :disabled="!confirmed || sending"
           @click="send"

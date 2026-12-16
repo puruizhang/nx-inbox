@@ -670,18 +670,36 @@ describe("PR-1 mobile contract, auth, session isolation, CSRF, pairing, and PKCE
       403,
     );
 
-    const paired = await call(app, {
-      method: "POST",
-      path: "/api/auth/mobile/pair",
-      headers: { cookie: webCookie, "x-forwarded-host": "inbox.example.com", "x-forwarded-proto": "https" },
-    });
-    assert.equal(paired.status, 201);
-    assert.equal(paired.body.ok, true);
-    const pairUri = new URL(String(paired.body.uri));
-    assert.equal(pairUri.protocol, "nxinbox:");
-    assert.equal(pairUri.hostname, "pair");
-    assert.equal(pairUri.searchParams.get("server"), "https://inbox.example.com/nx-inbox");
-    assert.equal(pairUri.searchParams.get("code"), paired.body.code);
+    const prevTrustProxy = process.env.NX_INBOX_TRUST_PROXY;
+    let paired;
+    try {
+      delete process.env.NX_INBOX_TRUST_PROXY;
+      const untrustedPaired = await call(app, {
+        method: "POST",
+        path: "/api/auth/mobile/pair",
+        headers: { cookie: webCookie, "x-forwarded-host": "evil.example.com", "x-forwarded-proto": "https" },
+      });
+      assert.equal(untrustedPaired.status, 201);
+      const untrustedUri = new URL(String(untrustedPaired.body.uri));
+      assert.match(untrustedUri.searchParams.get("server") ?? "", /^http:\/\/127\.0\.0\.1:\d+\/nx-inbox$/);
+
+      process.env.NX_INBOX_TRUST_PROXY = "true";
+      paired = await call(app, {
+        method: "POST",
+        path: "/api/auth/mobile/pair",
+        headers: { cookie: webCookie, "x-forwarded-host": "inbox.example.com", "x-forwarded-proto": "https" },
+      });
+      assert.equal(paired.status, 201);
+      assert.equal(paired.body.ok, true);
+      const pairUri = new URL(String(paired.body.uri));
+      assert.equal(pairUri.protocol, "nxinbox:");
+      assert.equal(pairUri.hostname, "pair");
+      assert.equal(pairUri.searchParams.get("server"), "https://inbox.example.com/nx-inbox");
+      assert.equal(pairUri.searchParams.get("code"), paired.body.code);
+    } finally {
+      if (prevTrustProxy === undefined) delete process.env.NX_INBOX_TRUST_PROXY;
+      else process.env.NX_INBOX_TRUST_PROXY = prevTrustProxy;
+    }
 
     // Concurrent exchange attempts: strictly 1 succeeds, second returns 401
     const [r1, r2] = await Promise.all([

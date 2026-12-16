@@ -5,19 +5,36 @@ import UserNotifications
 final class NotificationService: UNNotificationServiceExtension {
   private static let appGroupId = "group.com.nxinbox.mobile"
   private static let keychainService = "com.nxinbox.mobile"
+  private static let keychainAccessGroup: String? = {
+    let raw = (Bundle.main.object(forInfoDictionaryKey: "NxKeychainAccessGroup") as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    return raw?.isEmpty == false ? raw : nil
+  }()
   private static let timeoutSec: TimeInterval = 4.0
 
+  private let stateLock = NSLock()
   private var contentHandler: ((UNNotificationContent) -> Void)?
   private var bestAttemptContent: UNMutableNotificationContent?
   private var activeTask: URLSessionDataTask?
+
+  private func deliverOnce(_ content: UNNotificationContent) {
+    stateLock.lock()
+    let handler = contentHandler
+    contentHandler = nil
+    activeTask = nil
+    stateLock.unlock()
+    handler?(content)
+  }
 
   override func didReceive(
     _ request: UNNotificationRequest,
     withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
   ) {
-    self.contentHandler = contentHandler
     let mutable = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
+    stateLock.lock()
+    self.contentHandler = contentHandler
     self.bestAttemptContent = mutable
+    stateLock.unlock()
 
     let payload = Self.extractPayload(from: request.content.userInfo)
     let event = payload["event"] ?? ""
@@ -29,7 +46,7 @@ final class NotificationService: UNNotificationServiceExtension {
           let baseUrl = Self.readKeychainString(account: "nx.active.baseUrl"),
           let token = Self.readKeychainString(account: "nx.active.sessionToken"), token.hasPrefix("nxs_"),
           let url = Self.previewUrl(baseUrl: baseUrl, event: event, resourceId: resourceId, mailboxId: payload["mailboxId"]) else {
-      contentHandler(mutable)
+      deliverOnce(mutable)
       return
     }
 
@@ -43,9 +60,9 @@ final class NotificationService: UNNotificationServiceExtension {
     cfg.urlCache = nil
 
     let session = URLSession(configuration: cfg)
-    activeTask = session.dataTask(with: req) { [weak self] data, response, error in
+    let task = session.dataTask(with: req) { [weak self] data, response, error in
       defer { session.finishTasksAndInvalidate() }
-      guard let self, let handler = self.contentHandler else { return }
+      guard let self else { return }
       if error == nil, let http = response as? HTTPURLResponse, http.statusCode == 200, let data,
          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
         if let title = json["title"] as? String, !title.isEmpty { mutable.title = title }
@@ -58,14 +75,21 @@ final class NotificationService: UNNotificationServiceExtension {
           mutable.body = subtitle
         }
       }
-      handler(mutable)
+      self.deliverOnce(mutable)
     }
-    activeTask?.resume()
+    stateLock.lock()
+    activeTask = task
+    stateLock.unlock()
+    task.resume()
   }
 
   override func serviceExtensionTimeWillExpire() {
-    activeTask?.cancel()
-    if let handler = contentHandler, let content = bestAttemptContent { handler(content) }
+    stateLock.lock()
+    let task = activeTask
+    let content = bestAttemptContent
+    stateLock.unlock()
+    task?.cancel()
+    if let content { deliverOnce(content) }
   }
 
   private static func previewUrl(baseUrl: String, event: String, resourceId: String, mailboxId: String?) -> URL? {
@@ -105,10 +129,13 @@ final class NotificationService: UNNotificationServiceExtension {
   }
 
   private static func readKeychainString(account: String) -> String? {
+    guard let accessGroup = keychainAccessGroup else {
+      return nil
+    }
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: keychainService,
-      kSecAttrAccessGroup as String: appGroupId,
+      kSecAttrAccessGroup as String: accessGroup,
       kSecAttrAccount as String: account,
       kSecReturnData as String: true,
       kSecMatchLimit as String: kSecMatchLimitOne,

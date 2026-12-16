@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -64,7 +65,8 @@ export default function SettingsScreen() {
 
   useEffect(() => {
     setEndpointDraft(unifiedPushEndpoint);
-  }, [unifiedPushEndpoint]);
+    setPushNotice(null);
+  }, [unifiedPushEndpoint, activeInstance?.id]);
 
   const sendSummaryQuery = useQuery({
     queryKey: ["send-summary", activeInstance?.id ?? "none"],
@@ -594,7 +596,9 @@ export default function SettingsScreen() {
                 纯零正文唤醒（Zero-Body）
               </Text>
               <Text style={[styles.switchSub, { color: palette.muted }]}>
-                开启后仅展示安全兜底文案；关闭时应用直接回源自己的实例拉取标题与主题摘要
+                {Platform.OS === "ios"
+                  ? "开启后仅展示安全兜底文案；关闭后当前仅对应用前台通知生效（直接回源实例拉取标题与主题摘要），锁屏后台预览需配合 Xcode 原生 NotificationServiceExtension 构建。"
+                  : "开启后仅展示安全兜底文案；关闭时应用直接回源自己的实例拉取标题与主题摘要"}
               </Text>
             </View>
             <Switch
@@ -603,6 +607,27 @@ export default function SettingsScreen() {
               trackColor={{ false: palette.uiBorder, true: palette.accent }}
             />
           </View>
+
+          {Platform.OS === "ios" ? (
+            <View
+              style={[
+                styles.noticeBanner,
+                {
+                  backgroundColor: zeroBodyOnly ? palette.infoBg : palette.warnBg,
+                  borderColor: zeroBodyOnly ? palette.infoBorder : palette.warnBorder,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.noticeText,
+                  { color: zeroBodyOnly ? palette.info : palette.warn },
+                ]}
+              >
+                iOS 说明：在未接入 Apple Team ID 并用 Xcode 构建原生 NotificationServiceExtension（桥接 App Group 与 Keychain Access Group）前，iOS 后台与锁屏推送仍固定展示零正文兜底文案；关闭此开关当前仅影响应用位于前台时的通知预览补全。
+              </Text>
+            </View>
+          ) : null}
 
           <Text style={[styles.subLabel, { color: palette.muted }]}>推送通道模式</Text>
           <View style={styles.pillGroup}>

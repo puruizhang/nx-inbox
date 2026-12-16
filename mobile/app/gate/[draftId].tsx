@@ -129,7 +129,7 @@ export default function DraftGateScreen() {
     }
   }, [gateState.kind, draft, remainingMs, dispatch]);
 
-  const isOffline = detailQuery.isFetchPaused;
+  const isOffline = detailQuery.isPaused;
   const blockingCodes = useMemo(() => {
     if (!draft) return [];
     return computeBlockingCodes({
@@ -193,6 +193,11 @@ export default function DraftGateScreen() {
         if (err.status === 409 && err.code === "send_in_progress") {
           dispatch({ type: "SEND_LOCKED", draftId: draft.id });
           setActionError("检测到投递进行中（409），已锁定防重，请稍后手动刷新。");
+          return;
+        }
+        if (err.status === 409 && err.code === "send_outcome_unknown") {
+          dispatch({ type: "SEND_UNKNOWN", draftId: draft.id });
+          setActionError(DRAFT_FAILURE_MESSAGES.send_outcome_unknown);
           return;
         }
         const mapped = DRAFT_FAILURE_MESSAGES[err.code];
@@ -283,7 +288,9 @@ export default function DraftGateScreen() {
       ? palette.infoBg
       : gateState.kind === "sent"
         ? palette.okBg
-        : gateState.kind === "rejected" || gateState.kind === "expired"
+        : gateState.kind === "send_unknown" ||
+            gateState.kind === "rejected" ||
+            gateState.kind === "expired"
           ? palette.dangerBg
           : remainingMs < 3 * 60_000
             ? palette.dangerBg
@@ -296,7 +303,9 @@ export default function DraftGateScreen() {
       ? palette.info
       : gateState.kind === "sent"
         ? palette.ok
-        : gateState.kind === "rejected" || gateState.kind === "expired"
+        : gateState.kind === "send_unknown" ||
+            gateState.kind === "rejected" ||
+            gateState.kind === "expired"
           ? palette.danger
           : remainingMs < 3 * 60_000
             ? palette.danger
@@ -326,7 +335,7 @@ export default function DraftGateScreen() {
 
         <View style={[styles.stickyCountdown, { backgroundColor: countdownBg }]}>
           <AppIcon
-            name={gateState.kind === "sending" ? "lock" : "clock"}
+            name={gateState.kind === "sending" || gateState.kind === "send_unknown" ? "lock" : "clock"}
             size={14}
             color={countdownFg}
           />
@@ -337,11 +346,13 @@ export default function DraftGateScreen() {
                 ? "已拒绝"
                 : gateState.kind === "sending"
                   ? "投递中 409"
-                  : gateState.kind === "expired"
-                    ? "已过期"
-                    : draft
-                      ? formatCountdownMmSs(remainingMs)
-                      : "--:--"}
+                  : gateState.kind === "send_unknown"
+                    ? "结果未知"
+                    : gateState.kind === "expired"
+                      ? "已过期"
+                      : draft
+                        ? formatCountdownMmSs(remainingMs)
+                        : "--:--"}
           </Text>
         </View>
       </View>
@@ -451,6 +462,23 @@ export default function DraftGateScreen() {
                     手动刷新状态
                   </Text>
                 </Pressable>
+              </View>
+            ) : null}
+
+            {gateState.kind === "send_unknown" ? (
+              <View
+                style={[
+                  styles.statusCard,
+                  { backgroundColor: palette.dangerBg, borderColor: palette.dangerBorder },
+                ]}
+              >
+                <AppIcon name="warning" size={22} color={palette.danger} />
+                <Text style={[styles.statusCardTitle, { color: palette.danger }]}>
+                  上游投递结果未知（已锁定防重发）
+                </Text>
+                <Text style={[styles.statusCardBody, { color: palette.ink }]}>
+                  投递过程中连接中断或超时，系统已锁定该草稿以防止重复外发。请先前往已发送文件夹核对是否已送达，再决定是否重新起草。
+                </Text>
               </View>
             ) : null}
 

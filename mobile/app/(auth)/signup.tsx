@@ -18,9 +18,12 @@ import { MONO_FONT, RADIUS, useTheme } from "@/theme/tokens";
 export default function SignupScreen() {
   const palette = useTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ baseUrl?: string }>();
+  const params = useLocalSearchParams<{ baseUrl?: string; allowInsecureLan?: string }>();
 
   const [serverInput, setServerInput] = useState(params.baseUrl ?? "");
+  const [allowInsecureLan, setAllowInsecureLan] = useState(
+    params.allowInsecureLan === "1" || /^http:\/\//i.test(params.baseUrl ?? ""),
+  );
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [acceptedTerms, setAcceptedTerms] = useState(false);
@@ -43,17 +46,26 @@ export default function SignupScreen() {
     }
     setSubmitting(true);
     try {
-      const info = await probeServer(serverInput, false);
+      const info = await probeServer(serverInput, allowInsecureLan);
       const res = await mobileAuthApi.signup(info.baseUrl, email.trim().toLowerCase(), password);
+      const lanParam = allowInsecureLan || /^http:\/\//i.test(info.baseUrl) ? "1" : "0";
       if (res.requiresVerification) {
         router.replace({
           pathname: "/(auth)/verify",
-          params: { baseUrl: info.baseUrl, email: email.trim().toLowerCase() },
+          params: {
+            baseUrl: info.baseUrl,
+            email: email.trim().toLowerCase(),
+            allowInsecureLan: lanParam,
+          },
         });
       } else {
         router.replace({
           pathname: "/(auth)/login",
-          params: { serverUrl: info.baseUrl, email: email.trim().toLowerCase() },
+          params: {
+            serverUrl: info.baseUrl,
+            email: email.trim().toLowerCase(),
+            allowInsecureLan: lanParam,
+          },
         });
       }
     } catch (err) {
@@ -98,6 +110,27 @@ export default function SignupScreen() {
               { color: palette.ink, backgroundColor: palette.surfaceSubtle, borderColor: palette.uiBorder },
             ]}
           />
+
+          <View
+            style={[
+              styles.lanRow,
+              { backgroundColor: palette.surfaceSubtle, borderColor: palette.layoutBorder },
+            ]}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.lanTitle, { color: palette.ink }]}>
+                允许局域网 HTTP（仅私网 / .ts.net）
+              </Text>
+              <Text style={[styles.lanSub, { color: palette.muted }]}>
+                公网域名仍强制 HTTPS，仅限内网自测或 Tailscale 使用
+              </Text>
+            </View>
+            <Switch
+              value={allowInsecureLan}
+              onValueChange={setAllowInsecureLan}
+              trackColor={{ false: palette.uiBorder, true: palette.warn }}
+            />
+          </View>
 
           <Text style={[styles.label, { color: palette.ink }]}>邮箱</Text>
           <TextInput
@@ -201,6 +234,17 @@ const styles = StyleSheet.create({
     fontSize: 15,
   },
   mono: { fontFamily: MONO_FONT, fontSize: 13 },
+  lanRow: {
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  lanTitle: { fontSize: 13, fontWeight: "700" },
+  lanSub: { fontSize: 12, marginTop: 2 },
   termsRow: {
     flexDirection: "row",
     alignItems: "center",

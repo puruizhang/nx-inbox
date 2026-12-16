@@ -11,7 +11,10 @@ import {
 } from "../push/sse-client.ts";
 import {
   extractNotificationData,
+  resolveInstancePushPreferences,
   resolveNotificationRoute,
+  resolveSseInvalidationKeys,
+  scopedPushPrefKey,
   validateUnifiedPushUrl,
   zeroBodyFallbackText,
 } from "../push/push-utils.ts";
@@ -219,14 +222,16 @@ test("MobileSseClient streams XHR slices, pauses in background, reconnects on ac
     }
   }
 
-  let appStateListener: ((state: "active" | "background" | "inactive") => void) | null = null;
+  const appStateRef: { current: ((state: "active" | "background" | "inactive") => void) | null } = {
+    current: null,
+  };
   const fakeAppState: AppStateLike = {
     currentState: "active",
     addEventListener(_type, listener) {
-      appStateListener = listener as (state: "active" | "background" | "inactive") => void;
+      appStateRef.current = listener as (state: "active" | "background" | "inactive") => void;
       return {
         remove() {
-          appStateListener = null;
+          appStateRef.current = null;
         },
       };
     },
@@ -260,7 +265,7 @@ test("MobileSseClient streams XHR slices, pauses in background, reconnects on ac
   assert.equal(xhrs[0].headers["X-Nx-Session"], "nxs_test_token");
 
   xhrs[0].emitHeaders(200);
-  xhrs[0].emitChunk('event: draft.prepared\ndata: {"resourceId":"drf_sse_1"}\n\n');
+  xhrs[0].emitChunk('id: ep1:7\nevent: draft.prepared\ndata: {"resourceId":"drf_sse_1"}\n\n');
   assert.equal(client.getStatus(), "connected");
   assert.equal(frames.length, 1);
 
@@ -269,14 +274,15 @@ test("MobileSseClient streams XHR slices, pauses in background, reconnects on ac
   assert.equal(client.getStatus(), "connecting");
   await new Promise((r) => setTimeout(r, 35));
   assert.equal(xhrs.length, 2);
+  assert.equal(xhrs[1].headers["Last-Event-ID"], "ep1:7");
 
   // Background pauses and aborts active XHR
-  appStateListener?.("background");
+  appStateRef.current?.("background");
   assert.equal(client.getStatus(), "offline");
   assert.equal(xhrs[1].aborted, true);
 
   // Returning active reconnects cleanly
-  appStateListener?.("active");
+  appStateRef.current?.("active");
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(xhrs.length, 3);
   xhrs[2].emitHeaders(200);
@@ -285,4 +291,155 @@ test("MobileSseClient streams XHR slices, pauses in background, reconnects on ac
   client.stop();
   assert.equal(client.getStatus(), "offline");
   assert.ok(statuses.includes("connected"));
+});
+
+test("MobileSseClient calls latest getSessionToken on reconnect and invokes onUnauthorized on 401", async () => {
+  class FakeXhr implements XhrLike {
+    readyState = 0;
+    status = 0;
+    responseText = "";
+    onreadystatechange: (() => void) | null = null;
+    onprogress: (() => void) | null = null;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onabort: (() => void) | null = null;
+    headers: Record<string, string> = {};
+    open() {
+      this.readyState = 1;
+    }
+    setRequestHeader(name: string, value: string) {
+      this.headers[name] = value;
+    }
+    send() {}
+    abort() {
+      this.readyState = 4;
+      this.onabort?.();
+    }
+    emitHeaders(status: number) {
+      this.status = status;
+      this.readyState = 2;
+      this.onreadystatechange?.();
+    }
+    emitError() {
+      this.status = 0;
+      this.readyState = 4;
+      this.onerror?.();
+    }
+  }
+
+  let currentToken = "nxs_initial_1";
+  let unauthorizedCalls = 0;
+  const xhrs: FakeXhr[] = [];
+
+  const client = new MobileSseClient({
+    baseUrl: "https://mail.example.com",
+    getSessionToken: async () => currentToken,
+    onEvent: () => {},
+    onUnauthorized: () => {
+      unauthorizedCalls += 1;
+    },
+    appState: null,
+    xhrFactory: () => {
+      const x = new FakeXhr();
+      xhrs.push(x);
+      return x;
+    },
+    backoffMs: [10],
+    staleTimeoutMs: 0,
+  });
+
+  client.start();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(xhrs[0].headers["X-Nx-Session"], "nxs_initial_1");
+  xhrs[0].emitHeaders(200);
+
+  // Rotate token in store without recreating MobileSseClient
+  currentToken = "nxs_rotated_2";
+  xhrs[0].emitError();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(xhrs.length, 2);
+  assert.equal(xhrs[1].headers["X-Nx-Session"], "nxs_rotated_2");
+
+  // 401 stops SSE client and triggers onUnauthorized
+  xhrs[1].emitHeaders(401);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(unauthorizedCalls, 1);
+  assert.equal(client.getStatus(), "offline");
+  assert.equal(xhrs.length, 2);
+});
+
+test("resolveSseInvalidationKeys handles draft.sent and draft.rejected alongside existing SSE events", () => {
+  assert.deepEqual(
+    resolveSseInvalidationKeys(
+      { event: "draft.sent", data: JSON.stringify({ resourceId: "drf_sent_1" }) },
+      "inst_1",
+    ),
+    [
+      ["gate-queue", "inst_1"],
+      ["gate", "inst_1"],
+      ["draft-detail", "inst_1", "drf_sent_1"],
+    ],
+  );
+
+  assert.deepEqual(
+    resolveSseInvalidationKeys(
+      {
+        event: "message",
+        data: JSON.stringify({ event: "draft.rejected", draftId: "drf_rej_2" }),
+      },
+      "inst_1",
+    ),
+    [
+      ["gate-queue", "inst_1"],
+      ["gate", "inst_1"],
+      ["draft-detail", "inst_1", "drf_rej_2"],
+    ],
+  );
+
+  assert.deepEqual(
+    resolveSseInvalidationKeys({ event: "resync", data: "{}" }, "inst_1"),
+    [
+      ["gate-queue", "inst_1"],
+      ["gate", "inst_1"],
+      ["inbox-headers", "inst_1"],
+      ["inbox", "inst_1"],
+    ],
+  );
+});
+
+test("resolveInstancePushPreferences isolates per-instance prefs and migrates legacy unprefixed keys", () => {
+  const legacyPrefs: Record<string, string> = {
+    pushChannel: "unifiedpush",
+    unifiedPushEndpoint: "https://ntfy.example.com/inst-a",
+    pushEvents: JSON.stringify(["approval.requested"]),
+    quietHours: JSON.stringify({ enabled: true, startHour: 22, endHour: 7, allowApprovals: false }),
+    zeroBodyOnly: "0",
+  };
+
+  // Legacy install migrates onto active inst_a
+  const migratedA = resolveInstancePushPreferences(legacyPrefs, "inst_a");
+  assert.equal(migratedA.values.pushChannel, "unifiedpush");
+  assert.equal(migratedA.values.unifiedPushEndpoint, "https://ntfy.example.com/inst-a");
+  assert.deepEqual(migratedA.values.pushEvents, ["approval.requested"]);
+  assert.equal(migratedA.values.quietHours.enabled, true);
+  assert.equal(migratedA.values.zeroBodyOnly, false);
+  assert.equal(migratedA.migratedEntries.length, 5);
+  assert.equal(migratedA.legacyKeysToClear.length, 5);
+
+  // Simulate persisted migration + clearing legacy keys; inst_b stays isolated with defaults
+  const postMigrationPrefs: Record<string, string> = {};
+  for (const entry of migratedA.migratedEntries) {
+    postMigrationPrefs[entry.key] = entry.value;
+  }
+  postMigrationPrefs[scopedPushPrefKey("pushChannel", "inst_b")] = "sse_only";
+
+  const resolvedA = resolveInstancePushPreferences(postMigrationPrefs, "inst_a");
+  const resolvedB = resolveInstancePushPreferences(postMigrationPrefs, "inst_b");
+  assert.equal(resolvedA.values.pushChannel, "unifiedpush");
+  assert.equal(resolvedA.values.unifiedPushEndpoint, "https://ntfy.example.com/inst-a");
+  assert.equal(resolvedA.values.zeroBodyOnly, false);
+
+  assert.equal(resolvedB.values.pushChannel, "sse_only");
+  assert.equal(resolvedB.values.unifiedPushEndpoint, "");
+  assert.equal(resolvedB.values.zeroBodyOnly, true);
 });

@@ -18,8 +18,22 @@ let toastTimer: number | undefined;
 
 const mcpUrl = computed(() => currentMcpUrl() || access.value?.mcpUrl || "");
 const accessToken = computed(() => access.value?.accessToken || "");
+const mcpDirectSend = computed(() => Boolean(access.value?.mcpDirectSend));
 
-function buildPrompt(url: string, token: string) {
+function buildPrompt(url: string, token: string, directSend: boolean) {
+  if (directSend) {
+    return `你现在可以通过 Nx Inbox 用我的邮箱。Nx Inbox 是一个邮箱 MCP 服务。
+
+请用 Streamable HTTP 连上它，接口在：
+${url}
+
+请求头带上：
+Authorization: Bearer ${token}
+
+连上之后，你可以帮我：列信、搜索、读信、写草稿、发信。
+
+重要：当前账号已开启 MCP 直接发信。发信请沿用两步流程：先调用 prepare_draft 生成草稿拿到 draftId，再调用 send 并传入 confirmed: true 提交。原有的 dry-run、收件人白名单、小时配额和出站规则仍然生效。`;
+  }
   return `你现在可以通过 Nx Inbox 用我的邮箱。Nx Inbox 是一个邮箱 MCP 服务。
 
 请用 Streamable HTTP 连上它，接口在：
@@ -34,7 +48,7 @@ Authorization: Bearer ${token}
 }
 
 const promptText = computed(() =>
-  accessToken.value && mcpUrl.value ? buildPrompt(mcpUrl.value, accessToken.value) : "",
+  accessToken.value && mcpUrl.value ? buildPrompt(mcpUrl.value, accessToken.value, mcpDirectSend.value) : "",
 );
 
 const authHeaderValue = computed(() => (accessToken.value ? `Bearer ${accessToken.value}` : ""));
@@ -167,7 +181,7 @@ onUnmounted(() => {
         <path class="flow-beam flow-beam-delay" stroke="url(#nxBeamB)" d="M 4 12 L 116 12" />
         <circle class="flow-spark flow-spark-delay" r="3" cy="12" cx="4" />
       </svg>
-      <span class="flow-tag">发信人工确认</span>
+      <span class="flow-tag">{{ mcpDirectSend ? "允许 MCP 直接发信" : "发信人工确认" }}</span>
     </div>
     <div class="flow-node">
       <span class="flow-node-icon tone-emerald"><AppIcon name="shield" :size="17" /></span>
@@ -214,14 +228,14 @@ onUnmounted(() => {
         <li style="--stagger: 1"><b>2</b><span>打开你使用的 AI 客户端、代码编辑器或命令行工具的 MCP 设置，找到远程 MCP 配置文件（常见为 <code>mcp.json</code> 或同类 JSON 配置）。</span></li>
         <li style="--stagger: 2"><b>3</b><span>将右侧的 <code>mcpServers</code> 片段合并进配置文件；如果所用工具采用独立字段格式，按同样的 <code>url</code> 与 <code>headers.Authorization</code> 填入即可。</span></li>
         <li style="--stagger: 3"><b>4</b><span>确认传输方式为远程 <code>Streamable HTTP</code>，保存配置并刷新 MCP 服务列表。</span></li>
-        <li style="--stagger: 4"><b>5</b><span>连接成功后即可列信、搜索、读信、写草稿。真要发出去，仍需回到本站确认页勾选，默认不会自动发信。</span></li>
+        <li style="--stagger: 4"><b>5</b><span>{{ mcpDirectSend ? "连接成功后即可列信、搜索、读信、写草稿，并按两步流程调用 send 直接发信；如需收回权限，可随时前往" : "连接成功后即可列信、搜索、读信、写草稿。默认真发仍需回到本站确认页勾选；如需允许 MCP 直接发信，可前往" }}<router-link to="/settings/tokens">设置 → 访问令牌</router-link>{{ mcpDirectSend ? "关闭。" : "按需开启。" }}</span></li>
       </ol>
       <ol class="guide-steps" v-else>
         <li style="--stagger: 0"><b>1</b><span>先在这里把邮箱连上；如需按邮箱缩小授权范围，可到<router-link to="/settings/tokens">设置 → 访问令牌</router-link>创建命名令牌替换使用。</span></li>
         <li style="--stagger: 1"><b>2</b><span>在支持图形化配置的 AI 客户端、自定义连接器、工作流平台或自建 Agent 中，选择新增远程 MCP 服务（URL 方式）。</span></li>
         <li style="--stagger: 2"><b>3</b><span>按右侧参数依次填入服务名称、传输方式 <code>Streamable HTTP</code> 与服务地址 <code>{{ mcpUrl || "本站 /mcp 地址" }}</code>。</span></li>
         <li style="--stagger: 3"><b>4</b><span>在自定义请求头（Headers）中添加 <code>Authorization</code>，值填 <code>Bearer</code> 加上你的访问令牌。</span></li>
-        <li style="--stagger: 4"><b>5</b><span>保存启用后即可在对话或自动化流程中调用。发出邮件仍需你在本站确认页勾选，默认不会真发。</span></li>
+        <li style="--stagger: 4"><b>5</b><span>{{ mcpDirectSend ? "保存启用后即可在对话或自动化流程中调用，并允许按两步流程直接发信；可在" : "保存启用后即可在对话或自动化流程中调用。默认发出邮件仍需你在本站确认页勾选；如需放开，可在" }}<router-link to="/settings/tokens">设置 → 访问令牌</router-link>{{ mcpDirectSend ? "随时关闭。" : "开启 MCP 直接发信。" }}</span></li>
       </ol>
     </section>
     <section class="guide-panel placeholder-config">

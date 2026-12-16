@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { sanitizeHtml, type SanitizedHtml } from "./html-mail.js";
 import {
   DEFAULT_MAX_JSON_BYTES,
@@ -28,6 +28,7 @@ import {
 import {
   ATTACHMENT_BYTE_LIMIT,
   AttachmentTooLargeError,
+  buildReplyHeaders,
   DraftInput,
   MailboxActionError,
   ProviderRegistry,
@@ -53,6 +54,7 @@ import {
   connectionOwner,
   currentSessionContext,
   deleteMailboxConnection,
+  findUserIdByEmail,
   initializeAccounts,
   isAdmin,
   listUserMailboxConnections,
@@ -64,17 +66,19 @@ import {
   readDryRunOverride,
   readSendPolicy,
   registerMailboxChangeListener,
+  registerMailboxGrantChangedListener,
   registerSessionRevokedListener,
   registerSessionRotatedListener,
   saveSendPolicy,
   setMailboxConnectionEnabled,
+  signatureForConnection,
   startOAuthConnect,
   updateImapMailbox,
   userEmail,
   watchableConnectionsForUsers,
-  watchableConnectionsForWebhooks,
   type OAuthProviderName,
 } from "./accounts.js";
+import { applySignatureToDraftText } from "./signature.js";
 import { AuditLog } from "./audit-log.js";
 import {
   DraftStore,
@@ -88,7 +92,7 @@ import {
 } from "./draft-store.js";
 import { parseHourlyLimit, SendGuard, type SubmitOutcome } from "./send-guard.js";
 import { guardConfigFileAtStartup } from "./config-guard.js";
-import { ClaimStore } from "./claims.js";
+import { ClaimStore, closeClaimStore } from "./claims.js";
 import { buildCalendarReply, calendarInviteFromIcs, type CalendarResponse } from "./calendar.js";
 import {
   assertSafeWebhookUrl,
@@ -119,6 +123,7 @@ import {
 } from "./mobile-push.js";
 import { MobileEventHub } from "./mobile-events.js";
 import { reviewOutboundDraft } from "./llm-review.js";
+import { verdictFor } from "./virus-scan.js";
 import { GMAIL_CONNECTION_FAILED } from "./gmail-provider.js";
 import { GRAPH_CONNECTION_FAILED } from "./graph-provider.js";
 
@@ -151,6 +156,7 @@ export type AuditSink = (record: {
 const AUDIT_METADATA_KEYS = [
   "draftId",
   "messageId",
+  "replyToMessageId",
   "mailboxId",
   "connectionId",
   "provider",
@@ -176,6 +182,7 @@ export function sanitizeAuditMetadata(
 const DRAFT_LIST_STATUSES = new Set<DraftStatus>([
   "prepared",
   "sending",
+  "send_unknown",
   "sent",
   "rejected",
   "expired",
@@ -189,6 +196,10 @@ const AUDIT_QUERY_ACTIONS = new Set([
   "send_submitted",
   "send_rejected",
   "organize",
+  "mailbox_connected",
+  "mailbox_updated",
+  "mailbox_state_changed",
+  "mailbox_deleted",
 ]);
 
 async function openAuditBackend(): Promise<{ sink: AuditSink; log: AuditLog | null }> {
@@ -294,7 +305,21 @@ const tools = [
         subject: { type: "string" },
         text: { type: "string" },
         idempotency_key: { type: "string" },
-        replyToMessageId: { type: "string" },
+        replyToMessageId: {
+          type: "string",
+          description:
+            "Optional messageId to reply to within the same mailbox connection. Validated when preparing the draft; sets In-Reply-To / References headers (and provider thread linkage for Gmail/Outlook) on send.",
+        },
+        replyToMailboxId: {
+          type: "string",
+          description:
+            "Optional folder mailboxId of the message being replied to when it lives in another folder of the same mailbox connection.",
+        },
+        includeSignature: {
+          type: "boolean",
+          description:
+            "Whether to append the mailbox's configured signature (defaults to the mailbox signature setting). Pass true or false to override per draft. In replies, placed at the end of this reply's body before quoted text.",
+        },
         attachments: {
           type: "array",
           items: {
@@ -632,6 +657,9 @@ type AppContext = {
   store: DraftStore | null;
   webhookStore: WebhookStore | null;
   webhookDeliverOptions?: DeliverOptions;
+  pendingWebhooks: Set<Promise<void>>;
+  webhookAbort: AbortController;
+  closing: boolean;
   mobilePushStore: MobilePushStore | null;
   mobilePushDispatcher: MobilePushDispatcher | null;
   mobilePushDeliverOptions?: MobilePushDeliverOptions;
@@ -715,17 +743,20 @@ async function executeSend(
       ? { mailboxQuota: { hourlyLimit: quota, key: connectionId ?? draft.mailboxId } }
       : {}),
     forceDryRun: options.forceDryRun === true,
-    reviewOnTopic: async () => (await reviewOutboundDraft(
-      {
-        subject: draft.subject,
-        text: draft.text,
-        replyToMessageId: draft.replyToMessageId,
-        mailboxId: draft.mailboxId,
-      },
-      async (messageId, mailboxId) => (await registry.read(messageId, mailboxId))?.text,
-    )) !== "off_topic",
+    reviewFailOpen:
+      (process.env.NX_INBOX_LLM_REVIEW_FAIL_OPEN ?? "").trim().toLowerCase() === "true",
+    reviewOnTopic: async () =>
+      reviewOutboundDraft(
+        {
+          subject: draft.subject,
+          text: draft.text,
+          replyToMessageId: draft.replyToMessageId,
+          mailboxId: draft.replyToMailboxId ?? draft.mailboxId,
+        },
+        async (messageId, mailboxId) => (await registry.read(messageId, mailboxId))?.text,
+      ),
   });
-  await notifySendWebhook(ctx, actor, draft, outcome);
+  notifySendWebhook(ctx, actor, draft, outcome);
   switch (outcome.kind) {
     case "dry-run":
       return {
@@ -733,6 +764,11 @@ async function executeSend(
         value: { draftId, sent: false, dryRun: true, status: "prepared" },
       };
     case "sent":
+      publishDraftStatusEvent(ctx, "draft.sent", draft);
+      return {
+        ok: true,
+        value: { draftId, sent: true, providerMessageId: outcome.providerMessageId },
+      };
     case "already-sent":
       return {
         ok: true,
@@ -743,6 +779,12 @@ async function executeSend(
         ok: false,
         code: "send_in_progress",
         message: "该草稿正在提交中，请稍后查看发送结果",
+      };
+    case "send-unknown":
+      return {
+        ok: false,
+        code: "send_outcome_unknown",
+        message: "上游投递结果未知，已锁定防重发，请先到已发送文件夹核对后再决定是否重新起草",
       };
     case "rejected":
       return { ok: false, code: outcome.code, message: outcome.message };
@@ -853,17 +895,21 @@ function toolErrorStatus(code: string): number {
   if (code === "not_found") return 404;
   if (code === "folder_missing" || code === "lease_expired") return 409;
   if (code === "attachment_too_large") return 413;
-  if (code === "consumer_mismatch" || code === "mailbox_forbidden") return 403;
+  if (code === "consumer_mismatch" || code === "mailbox_forbidden" || code === "infected_attachment") return 403;
   if (code === "claim_store_unavailable") return 503;
   return 400;
 }
 
 let claimStorePromise: Promise<ClaimStore | null> | undefined;
+let claimStorePath: string | undefined;
 
 function openClaimStore(): Promise<ClaimStore | null> {
   const path = process.env.NX_INBOX_AUTH_PATH;
   if (!path) return Promise.resolve(null);
-  claimStorePromise ??= ClaimStore.open(path);
+  if (!claimStorePromise || claimStorePath !== path) {
+    claimStorePath = path;
+    claimStorePromise = ClaimStore.open(path);
+  }
   return claimStorePromise;
 }
 
@@ -880,52 +926,121 @@ function clampNumber(value: unknown, fallback: number, min: number, max: number)
   return Math.min(max, Math.max(min, Math.floor(parsed)));
 }
 
+const MAX_PENDING_WEBHOOKS = 256;
+
+function abortableWebhookSleep(signal: AbortSignal): (ms: number) => Promise<void> {
+  return (ms: number) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new Error("aborted"));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new Error("aborted"));
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      timer.unref?.();
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+}
+
+function publishDraftStatusEvent(
+  ctx: AppContext,
+  event: "draft.sent" | "draft.rejected",
+  draft: { id: string; owner: string; mailboxId: string },
+): void {
+  if (!ctx.mobileEventHub) return;
+  const recipients = new Set<string>(approvalRecipientsForMailbox(draft.mailboxId, ""));
+  if (draft.owner) recipients.add(draft.owner);
+  const at = ctx.now().toISOString();
+  for (const uid of recipients) {
+    ctx.mobileEventHub.publish(uid, event, {
+      resourceId: draft.id,
+      mailboxId: draft.mailboxId,
+      at,
+    });
+  }
+}
+
+function enqueueOutboundWebhook(
+  ctx: AppContext,
+  event: WebhookEvent,
+  ownerUserId?: string,
+): void {
+  if (ctx.closing || ctx.pendingWebhooks.size >= MAX_PENDING_WEBHOOKS) return;
+  const task = dispatchOutboundWebhook(ctx, event, ownerUserId)
+    .catch(() => undefined)
+    .finally(() => {
+      ctx.pendingWebhooks.delete(task);
+    });
+  ctx.pendingWebhooks.add(task);
+}
+
 async function dispatchOutboundWebhook(
   ctx: AppContext,
   event: WebhookEvent,
   ownerUserId?: string,
 ): Promise<void> {
   await emitWebhook(event);
-  if (!ctx.webhookStore) return;
+  if (ctx.closing || !ctx.webhookStore) return;
   const connectionId = connectionIdForMailbox(event.mailboxId);
-  const targets = ctx.webhookStore.listActiveTargetsForEvent(event.event, {
-    ...(ownerUserId ? { userId: ownerUserId } : {}),
-    connectionId,
-  });
+  let targets;
+  try {
+    targets = ctx.webhookStore.listActiveTargetsForEvent(event.event, {
+      ...(ownerUserId ? { userId: ownerUserId } : {}),
+      connectionId,
+    });
+  } catch {
+    return;
+  }
   if (!targets.length) return;
   const bodyText = webhookBody(event);
-  await Promise.all(
+  const deliverOptions: DeliverOptions = {
+    sleep: abortableWebhookSleep(ctx.webhookAbort.signal),
+    ...ctx.webhookDeliverOptions,
+    now: ctx.now,
+  };
+  await Promise.allSettled(
     targets.map(async (target) => {
+      if (ctx.closing) return;
       const delivery = await deliverSignedWebhook(
         { url: target.url, secret: target.secret },
         event.event,
         bodyText,
-        { ...ctx.webhookDeliverOptions, now: ctx.now },
+        deliverOptions,
       );
-      ctx.webhookStore?.recordDelivery({
-        id: delivery.deliveryId,
-        webhookId: target.id,
-        userId: target.userId,
-        event: event.event,
-        mailboxId: event.mailboxId,
-        draftId: event.draftId,
-        status: delivery.ok ? "ok" : "failed",
-        httpStatus: delivery.httpStatus,
-        attempts: delivery.attempts,
-        durationMs: delivery.durationMs,
-        errorCode: delivery.errorCode,
-        now: ctx.now(),
-      });
+      if (ctx.closing) return;
+      try {
+        ctx.webhookStore?.recordDelivery({
+          id: delivery.deliveryId,
+          webhookId: target.id,
+          userId: target.userId,
+          event: event.event,
+          mailboxId: event.mailboxId,
+          draftId: event.draftId,
+          status: delivery.ok ? "ok" : "failed",
+          httpStatus: delivery.httpStatus,
+          attempts: delivery.attempts,
+          durationMs: delivery.durationMs,
+          errorCode: delivery.errorCode,
+          now: ctx.now(),
+        });
+      } catch {
+      }
     }),
   );
 }
 
-async function notifySendWebhook(
+function notifySendWebhook(
   ctx: AppContext,
   actor: string,
   draft: DraftSnapshot,
   outcome: SubmitOutcome,
-): Promise<void> {
+): void {
   const base = {
     at: ctx.now().toISOString(),
     actor,
@@ -933,11 +1048,11 @@ async function notifySendWebhook(
     mailboxId: draft.mailboxId,
   };
   if (outcome.kind === "dry-run") {
-    await dispatchOutboundWebhook(ctx, { event: "send.dry_run", ...base }, draft.owner);
+    enqueueOutboundWebhook(ctx, { event: "send.dry_run", ...base }, draft.owner);
     return;
   }
   if (outcome.kind === "sent") {
-    await dispatchOutboundWebhook(
+    enqueueOutboundWebhook(
       ctx,
       {
         event: "send.submitted",
@@ -948,8 +1063,16 @@ async function notifySendWebhook(
     );
     return;
   }
+  if (outcome.kind === "send-unknown") {
+    enqueueOutboundWebhook(
+      ctx,
+      { event: "send.failed", ...base, reason: "send_outcome_unknown" },
+      draft.owner,
+    );
+    return;
+  }
   if (outcome.kind === "rejected" && outcome.code === "send_failed") {
-    await dispatchOutboundWebhook(
+    enqueueOutboundWebhook(
       ctx,
       { event: "send.failed", ...base, reason: "send_failed" },
       draft.owner,
@@ -1039,6 +1162,9 @@ async function prepareCalendarReply(
     subject: `${verb}：${summary}`,
     text: `日历回复：${verb}「${summary}」。确认后才会发出。`,
     icalendar: buildCalendarReply(invite, response as CalendarResponse, from || invite.attendee || "attendee@localhost"),
+    replyToMessageId: message.id,
+    replyToMailboxId: message.mailboxId,
+    includeSignature: false,
     idempotency_key: args.idempotency_key,
   }, registry, source);
 }
@@ -1071,6 +1197,16 @@ async function downloadAttachment(
         reason: "not_found",
       });
       throw new ToolError("not_found", "附件不存在");
+    }
+    const scan = await verdictFor(file.content);
+    if (scan?.status === "infected") {
+      auditRecord(ctx, identity.actor, "message_read", "download_attachment", {
+        messageId,
+        mailboxId,
+        outcome: "failed",
+        reason: "infected",
+      });
+      throw new ToolError("infected_attachment", "附件未通过病毒扫描，已阻止下载");
     }
     auditRecord(ctx, identity.actor, "message_read", "download_attachment", {
       messageId,
@@ -1121,15 +1257,39 @@ function assertMailboxLevel(
 
 async function prepareDraft(
   ctx: AppContext,
-  identity: { actor: string; userId?: string },
+  identity: { actor: string; userId?: string; boundMailboxIds?: readonly string[] },
   args: Record<string, unknown>,
   registry: ProviderRegistry,
   source: "web" | "mcp",
 ): Promise<PreparedDraft> {
   if (!ctx.store) throw new DraftStoreUnavailableError();
-  const replyToMessageId = typeof args.replyToMessageId === "string" ? args.replyToMessageId.trim() : "";
+  if (args.replyToMessageId !== undefined && args.replyToMessageId !== null && typeof args.replyToMessageId !== "string") {
+    throw new ToolError("invalid_request", "replyToMessageId 必须是字符串");
+  }
+  if (args.replyToMailboxId !== undefined && args.replyToMailboxId !== null && typeof args.replyToMailboxId !== "string") {
+    throw new ToolError("invalid_request", "replyToMailboxId 必须是字符串");
+  }
+  if (args.includeSignature !== undefined && typeof args.includeSignature !== "boolean") {
+    throw new ToolError("invalid_request", "includeSignature 必须是布尔值");
+  }
+  const rawReplyToMessageId = typeof args.replyToMessageId === "string" ? args.replyToMessageId : "";
+  const replyToMessageId = rawReplyToMessageId.trim();
+  if (rawReplyToMessageId.length > 0 && !replyToMessageId) {
+    throw new ToolError("invalid_request", "replyToMessageId 不能为空白");
+  }
   if (replyToMessageId.length > 200) {
     throw new ToolError("invalid_request", "replyToMessageId 过长");
+  }
+  const rawReplyToMailboxId = typeof args.replyToMailboxId === "string" ? args.replyToMailboxId : "";
+  const replyToMailboxIdArg = rawReplyToMailboxId.trim();
+  if (rawReplyToMailboxId.length > 0 && !replyToMailboxIdArg) {
+    throw new ToolError("invalid_request", "replyToMailboxId 不能为空白");
+  }
+  if (replyToMailboxIdArg.length > 200) {
+    throw new ToolError("invalid_request", "replyToMailboxId 过长");
+  }
+  if (replyToMailboxIdArg && !replyToMessageId) {
+    throw new ToolError("invalid_request", "指定 replyToMailboxId 时必须同时提供 replyToMessageId");
   }
   const icalendar = typeof args.icalendar === "string" && args.icalendar.includes("BEGIN:VCALENDAR")
     ? args.icalendar
@@ -1143,7 +1303,6 @@ async function prepareDraft(
     text: String(args.text ?? ""),
     attachments: parseDraftAttachments(args.attachments),
     ...(icalendar ? { icalendar } : {}),
-    ...(replyToMessageId ? { replyToMessageId } : {}),
   };
   const idempotencyKey =
     typeof args.idempotency_key === "string" ? args.idempotency_key : "";
@@ -1155,6 +1314,79 @@ async function prepareDraft(
   if (!resolvedMailboxId) throw new Error("unknown mailbox");
   input.mailboxId = resolvedMailboxId;
   assertMailboxLevel(identity, input.mailboxId, "draft");
+  if (replyToMessageId) {
+    let replyMailboxId = input.mailboxId;
+    if (replyToMailboxIdArg) {
+      const resolvedReplyMailbox =
+        ctx.mailCache?.resolveCachedMailboxId(ownerKey, registry, replyToMailboxIdArg) ??
+        (await registry.resolveMailboxId(replyToMailboxIdArg));
+      if (!resolvedReplyMailbox) {
+        throw new ToolError("not_found", "回复目标邮箱不存在");
+      }
+      replyMailboxId = resolvedReplyMailbox;
+    }
+    const draftConnId = connectionIdForMailbox(input.mailboxId);
+    const replyBoxConnId = connectionIdForMailbox(replyMailboxId);
+    const replyMsgConnId = connectionIdForMailbox(replyToMessageId);
+    if (
+      (draftConnId && replyBoxConnId && draftConnId !== replyBoxConnId) ||
+      (draftConnId && replyMsgConnId && draftConnId !== replyMsgConnId)
+    ) {
+      throw new ToolError("mailbox_forbidden", "回复的原邮件必须属于同一条已授权邮箱连接");
+    }
+    const draftProvider = registry.findProviderForMailbox(input.mailboxId);
+    const replyBoxProvider = registry.findProviderForMailbox(replyMailboxId);
+    const replyMsgProvider = registry.findProviderForMailbox(replyToMessageId);
+    if (
+      (draftProvider && replyBoxProvider && draftProvider !== replyBoxProvider) ||
+      (draftProvider && replyMsgProvider && draftProvider !== replyMsgProvider)
+    ) {
+      throw new ToolError("mailbox_forbidden", "回复的原邮件必须属于同一条已授权邮箱连接");
+    }
+    if (!mailboxIsBound(identity, replyMailboxId)) {
+      throw new ToolError("mailbox_forbidden", "你没有该邮箱的相应权限");
+    }
+    assertMailboxLevel(identity, replyMailboxId, "read");
+    let original = ctx.mailCache
+      ? await ctx.mailCache.read(ownerKey, registry, replyToMessageId, replyMailboxId)
+      : await registry.read(replyToMessageId, replyMailboxId);
+    if (!original && !replyToMailboxIdArg && ctx.mailCache) {
+      const cachedSummary = ctx.mailCache.getCachedMessageSummary(ownerKey, replyToMessageId);
+      if (cachedSummary?.mailboxId && cachedSummary.mailboxId !== replyMailboxId) {
+        const cachedConnId = connectionIdForMailbox(cachedSummary.mailboxId);
+        const cachedProvider = registry.findProviderForMailbox(cachedSummary.mailboxId);
+        const sameConn = !draftConnId || !cachedConnId || draftConnId === cachedConnId;
+        const sameProvider = !draftProvider || !cachedProvider || draftProvider === cachedProvider;
+        if (sameConn && sameProvider && mailboxIsBound(identity, cachedSummary.mailboxId)) {
+          assertMailboxLevel(identity, cachedSummary.mailboxId, "read");
+          original = await ctx.mailCache.read(
+            ownerKey,
+            registry,
+            replyToMessageId,
+            cachedSummary.mailboxId,
+          );
+          if (original) replyMailboxId = cachedSummary.mailboxId;
+        }
+      }
+    }
+    if (!original) {
+      throw new ToolError("not_found", "回复的原邮件不存在");
+    }
+    const replyHeaders = buildReplyHeaders(original);
+    input.replyToMessageId = original.id;
+    input.replyToMailboxId = original.mailboxId || replyMailboxId;
+    if (replyHeaders.inReplyTo) input.replyInReplyTo = replyHeaders.inReplyTo;
+    if (replyHeaders.references?.length) input.replyReferences = replyHeaders.references;
+    if (original.threadId) input.replyThreadId = original.threadId;
+  }
+  if (input.text.trim()) {
+    const sig = signatureForConnection(connectionIdForMailbox(input.mailboxId));
+    input.text = applySignatureToDraftText(input.text, sig, {
+      ...(typeof args.includeSignature === "boolean"
+        ? { includeSignature: args.includeSignature }
+        : {}),
+    });
+  }
   const prepared = ctx.store.createDraft({
     owner: identity.actor,
     input,
@@ -1167,6 +1399,7 @@ async function prepareDraft(
     draftId: prepared.draftId,
     mailboxId: input.mailboxId,
     to: input.to,
+    ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
   });
   if (prepared.created === true) {
     const at = ctx.now().toISOString();
@@ -1377,6 +1610,10 @@ function draftPayload(
     dryRun: draft.dryRun,
     from,
     status: draft.status,
+    ...(draft.replyToMessageId ? { replyToMessageId: draft.replyToMessageId } : {}),
+    ...(draft.replyInReplyTo ? { inReplyTo: draft.replyInReplyTo } : {}),
+    ...(draft.replyReferences?.length ? { references: draft.replyReferences } : {}),
+    ...(draft.replyThreadId ? { threadId: draft.replyThreadId } : {}),
     rejectReason: draft.rejectReason ?? null,
   };
 }
@@ -1430,6 +1667,7 @@ const SEND_FAILURES: Record<string, string> = {
   leftover_placeholder: OUTBOUND_RULE_MESSAGES.leftover_placeholder,
   duplicate: OUTBOUND_RULE_MESSAGES.duplicate,
   claimed_attachment: OUTBOUND_RULE_MESSAGES.claimed_attachment,
+  send_outcome_unknown: "上游投递结果未知，已锁定防重发，请先到已发送文件夹核对后再决定是否重新起草",
 };
 
 function sendFailureMessage(code: string, message: string): string {
@@ -1730,6 +1968,15 @@ async function callTool(
         });
         throw new Error("draft not found");
       }
+      if (!canConfirm(identity, draft)) {
+        auditRecord(ctx, identity.actor, "send_rejected", "send", {
+          draftId,
+          mailboxId: draft.mailboxId,
+          reason: "mailbox_forbidden",
+          outcome: "failed",
+        });
+        throw new ToolError("mailbox_forbidden", "你没有确认这只邮箱的权限");
+      }
       const outcome = await executeSend(ctx, identity.actor, draft, registry, {
         forceDryRun: args.dryRun === true,
       });
@@ -1894,7 +2141,12 @@ async function restInner(
       const value = ctx.mailCache
         ? await ctx.mailCache.listMailboxes(identity?.userId ?? "system", requestProviders, { forceRefresh })
         : await requestProviders.listMailboxes();
-      json(res, 200, { mailboxes: value });
+      json(res, 200, {
+        mailboxes: value.map((box) => {
+          const sig = signatureForConnection(box.connectionId ?? connectionIdForMailbox(box.id));
+          return sig.text ? { ...box, signature: sig.text, signatureEnabled: sig.enabled } : box;
+        }),
+      });
       return true;
     }
     if (req.method === "GET" && parsed.pathname === "/api/mail/search") {
@@ -2128,19 +2380,29 @@ async function restInner(
         return true;
       }
       const operator = (parsed.searchParams.get("operator") ?? "").trim();
-      if (operator && operator !== identity!.actor) {
+      const isTeamAdmin = Boolean(identity?.userId && isAdmin(identity.userId));
+      if (!isTeamAdmin && operator && operator !== identity!.actor) {
         json(res, 200, { records: [] });
         return true;
       }
-      json(res, 200, {
-        records: ctx.auditLog.list({
-          actor: identity!.actor,
-          ...(action ? { action } : {}),
-          ...(since ? { since } : {}),
-          ...(before ? { before } : {}),
-          limit: 100,
-        }).filter((record) => !identity!.boundMailboxIds || (record.mailboxId !== null && mailboxIsBound(identity!, record.mailboxId))),
+      const resolvedActor = isTeamAdmin
+        ? operator
+          ? (findUserIdByEmail(operator) ?? operator)
+          : undefined
+        : identity!.actor;
+      const rawRecords = ctx.auditLog.list({
+        ...(resolvedActor ? { actor: resolvedActor } : {}),
+        ...(action ? { action } : {}),
+        ...(since ? { since } : {}),
+        ...(before ? { before } : {}),
+        limit: identity!.boundMailboxIds ? 500 : 100,
       });
+      const records = identity!.boundMailboxIds
+        ? rawRecords
+            .filter((record) => record.mailboxId !== null && mailboxIsBound(identity!, record.mailboxId))
+            .slice(0, 100)
+        : rawRecords;
+      json(res, 200, { records });
       return true;
     }
     if (req.method === "POST" && parsed.pathname === "/api/mail/drafts") {
@@ -2231,7 +2493,9 @@ async function restInner(
           json(res, 503, { ok: false, error: "events_unavailable", message: "实时事件流暂不可用" });
           return true;
         }
-        ctx.mobileEventHub.attach(sessionIdentity.userId, req, res);
+        ctx.mobileEventHub.attach(sessionIdentity.userId, req, res, {
+          sessionTokenHash: sessionCtx.tokenHash,
+        });
         return true;
       }
       if (req.method === "GET" && parsed.pathname === "/api/mobile/notify-preview") {
@@ -2726,6 +2990,7 @@ async function restInner(
           ),
           ownerEmail: userEmail(viewed.draft.owner),
         },
+        canConfirm: canConfirm(identity!, viewed.draft),
         quota: quotaFor(ctx, viewed.draft.owner, viewed.draft.mailboxId),
         ruleWarnings: ruleWarnings(ctx, viewed.draft.owner, viewed.draft),
       });
@@ -2781,7 +3046,8 @@ async function restInner(
         ...(reason ? { reason } : {}),
       });
       if (viewed.draft.status === "prepared") {
-        await dispatchOutboundWebhook(
+        publishDraftStatusEvent(ctx, "draft.rejected", outcome);
+        enqueueOutboundWebhook(
           ctx,
           {
             event: "draft.rejected",
@@ -2859,11 +3125,13 @@ async function restInner(
         const status =
           outcome.code === "quota_exceeded"
             ? 429
-            : outcome.code === "send_in_progress"
+            : outcome.code === "send_in_progress" || outcome.code === "send_outcome_unknown"
               ? 409
-              : outcome.code === "mailbox_forbidden"
-                ? 403
-                : 400;
+              : outcome.code === "llm_review_unavailable"
+                ? 503
+                : outcome.code === "mailbox_forbidden"
+                  ? 403
+                  : 400;
         json(res, status, {
           ok: false,
           error: outcome.code,
@@ -3016,15 +3284,22 @@ function serveWeb(req: IncomingMessage, res: ServerResponse): boolean {
   return true;
 }
 
+function constantTimeSecretEqual(candidate: string, expected: string | undefined): boolean {
+  if (!candidate || !expected) return false;
+  const a = createHash("sha256").update(candidate, "utf8").digest();
+  const b = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
 function auth(
   req: IncomingMessage,
 ): { actor: string; scopes: Set<Scope>; userId?: string; boundMailboxIds?: string[] } | null {
   const value = req.headers.authorization;
   if (!value?.startsWith("Bearer ")) return null;
   const token = value.slice(7);
-  if (token && token === process.env.NX_INBOX_SEND_TOKEN)
+  if (constantTimeSecretEqual(token, process.env.NX_INBOX_SEND_TOKEN))
     return { actor: "send-token", scopes: new Set(["read", "draft", "send"]) };
-  if (token && token === process.env.NX_INBOX_API_TOKEN)
+  if (constantTimeSecretEqual(token, process.env.NX_INBOX_API_TOKEN))
     return { actor: "reader-token", scopes: new Set(["read", "draft", "organize"]) };
   return null;
 }
@@ -3051,7 +3326,7 @@ async function handleMcp(
       response = {
         protocolVersion: "2025-03-26",
         capabilities: { tools: {} },
-        serverInfo: { name: "nx-inbox", version: "0.9.0" },
+        serverInfo: { name: "nx-inbox", version: "0.9.1" },
       };
     else if (request.method === "notifications/initialized")
       return res.writeHead(202).end(), true;
@@ -3143,10 +3418,16 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
     ...(deps.mobilePushDeliverOptions ?? {}),
     ...(deps.mobilePushFetch ? { fetchImpl: deps.mobilePushFetch } : {}),
   };
+  const pendingWebhooks = new Set<Promise<void>>();
+  const webhookAbort = new AbortController();
+  let mailWatcher: MailWatcher | null = null;
   const mobileEventHub =
     deps.mobileEventHub !== undefined
       ? deps.mobileEventHub
-      : new MobileEventHub({ now });
+      : new MobileEventHub({
+          now,
+          onConnectionsChanged: () => mailWatcher?.syncWatchers(),
+        });
   const mobilePushDispatcher = mobilePushStore
     ? new MobilePushDispatcher({
         store: mobilePushStore,
@@ -3154,17 +3435,19 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
         deliverOptions: mobilePushDeliverOptions,
       })
     : null;
-  const mailWatcher =
+  mailWatcher =
     webhookStore && deps.enableMailWatcher
       ? new MailWatcher({
           store: webhookStore,
           loadTargets: () => {
             const hooksByUser = webhookStore.listUsersWithActiveMailReceived();
             const pushUsers = new Set(mobilePushStore?.listUsersWithEvent("mail.received") ?? []);
-            const unionUsers = new Set([...hooksByUser.keys(), ...pushUsers]);
+            const sseUsers = new Set(mobileEventHub?.listConnectedUserIds() ?? []);
+            const unionUsers = new Set([...hooksByUser.keys(), ...pushUsers, ...sseUsers]);
+            const deliveryUsers = new Set([...pushUsers, ...sseUsers]);
             return watchableConnectionsForUsers(unionUsers, {
               webhooksByUser: hooksByUser,
-              pushUserIds: pushUsers,
+              pushUserIds: deliveryUsers,
             });
           },
           deliverOptions: deps.webhookDeliverOptions,
@@ -3176,24 +3459,26 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
             mailCache?.notifyNewMail(conn.userId, conn.connectionId, conn.provider);
             const subscribers = conn.pushUserIds ?? [];
             if (!subscribers.length) return;
-            const activePushSubscribers = new Set(
+            const connectedSseUsers = new Set(mobileEventHub?.listConnectedUserIds() ?? []);
+            const activePushUsers = new Set(
               mobilePushStore?.listUsersWithEvent("mail.received") ?? [],
             );
-            const targetUsers = subscribers.filter((uid) => activePushSubscribers.has(uid));
-            if (!targetUsers.length) return;
+            const sseTargets = subscribers.filter((uid) => connectedSseUsers.has(uid));
+            const pushTargets = subscribers.filter((uid) => activePushUsers.has(uid));
+            if (!sseTargets.length && !pushTargets.length) return;
             let deletedAny = false;
             for (const msg of newMessages) {
               const at = now().toISOString();
-              for (const uid of targetUsers) {
+              for (const uid of sseTargets) {
                 mobileEventHub?.publish(uid, "mail.received", {
                   resourceId: msg.id,
                   mailboxId: msg.mailboxId,
                   at,
                 });
               }
-              if (mobilePushDispatcher) {
+              if (mobilePushDispatcher && pushTargets.length > 0) {
                 const results = await mobilePushDispatcher.dispatchToUsers(
-                  targetUsers,
+                  pushTargets,
                   "mail.received",
                   { resourceId: msg.id },
                 );
@@ -3218,6 +3503,9 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
     store,
     webhookStore,
     webhookDeliverOptions: deps.webhookDeliverOptions,
+    pendingWebhooks,
+    webhookAbort,
+    closing: false,
     mobilePushStore,
     mobilePushDispatcher,
     mobilePushDeliverOptions,
@@ -3247,7 +3535,16 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
       if (provider) mailCache.warmConnection(event.userId, event.connectionId, provider);
     }
   });
+  const unsubscribeMailboxGrantChanges = registerMailboxGrantChangedListener((event) => {
+    mailCache?.invalidateUserConnection(event.userId, event.mailboxId);
+    mailWatcher?.syncWatchers();
+  });
   const unsubscribeSessionRevoked = registerSessionRevokedListener((event) => {
+    if (event.all) {
+      mobileEventHub?.disconnectUser(event.userId);
+    } else if (event.tokenHash) {
+      mobileEventHub?.disconnectSession(event.tokenHash);
+    }
     if (!mobilePushStore) return;
     const removed = event.all
       ? mobilePushStore.deleteByUser(event.userId) > 0
@@ -3260,6 +3557,7 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
   });
   const unsubscribeSessionRotated = registerSessionRotatedListener((event) => {
     mobilePushStore?.rotateSessionHash(event.oldTokenHash, event.newTokenHash);
+    mobileEventHub?.rotateSessionHash(event.oldTokenHash, event.newTokenHash);
   });
   const scanExpiringDrafts = async (): Promise<number> => {
     if (!store) return 0;
@@ -3310,8 +3608,14 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
     mobileEventHub?.closeAll();
     return originalClose(cb);
   }) as Server["close"];
+  let closedResources = false;
   server.on("close", () => {
+    if (closedResources) return;
+    closedResources = true;
+    ctx.closing = true;
+    webhookAbort.abort();
     unsubscribeMailboxChanges();
+    unsubscribeMailboxGrantChanges();
     unsubscribeSessionRevoked();
     unsubscribeSessionRotated();
     if (expiringTimer) clearInterval(expiringTimer);
@@ -3323,6 +3627,18 @@ export async function createApp(deps: AppDeps = {}): Promise<Server> {
     if (deps.mobilePushStore === undefined) {
       mobilePushStore?.close();
     }
+    if (deps.draftStore === undefined) {
+      store?.close();
+    }
+    if (deps.webhookStore === undefined) {
+      webhookStore?.close();
+    }
+    if (deps.auditSink === undefined) {
+      auditBackend.log?.close();
+    }
+    closeClaimStore();
+    claimStorePromise = undefined;
+    claimStorePath = undefined;
   });
   return server;
 }

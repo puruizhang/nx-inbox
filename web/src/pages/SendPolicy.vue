@@ -90,6 +90,7 @@ onMounted(() => {
     <router-link to="/settings/mailboxes">邮箱连接</router-link>
     <router-link to="/settings/tokens">访问令牌</router-link>
     <router-link to="/settings/webhooks">Webhook</router-link>
+    <router-link to="/settings/devices">移动设备</router-link>
     <router-link v-if="isAdmin" to="/settings/send">发送策略</router-link>
     <router-link v-if="isAdmin" to="/settings/members">成员</router-link>
   </nav>

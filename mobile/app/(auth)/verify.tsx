@@ -4,25 +4,36 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
 } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { ApiError, mobileAuthApi, probeServer } from "@/api/client";
+import { ApiError, mobileAuthApi, probeServer, resendVerificationCode } from "@/api/client";
 import { AppIcon } from "@/components/AppIcon";
 import { MONO_FONT, RADIUS, useTheme } from "@/theme/tokens";
 
 export default function VerifyScreen() {
   const palette = useTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ baseUrl?: string; email?: string }>();
+  const params = useLocalSearchParams<{
+    baseUrl?: string;
+    email?: string;
+    allowInsecureLan?: string;
+  }>();
 
   const [baseUrl, setBaseUrl] = useState(params.baseUrl ?? "");
+  const [allowInsecureLan, setAllowInsecureLan] = useState(
+    params.allowInsecureLan === "1" || /^http:\/\//i.test(params.baseUrl ?? ""),
+  );
   const [email, setEmail] = useState(params.email ?? "");
   const [code, setCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [retryCountdown, setRetryCountdown] = useState(0);
 
@@ -32,20 +43,31 @@ export default function VerifyScreen() {
     return () => clearInterval(t);
   }, [retryCountdown]);
 
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = setInterval(() => setResendCooldown((s) => (s <= 1 ? 0 : s - 1)), 1000);
+    return () => clearInterval(t);
+  }, [resendCooldown]);
+
   const handleVerify = async () => {
     if (submitting || retryCountdown > 0) return;
     setError("");
+    setNotice("");
     if (!baseUrl.trim() || !email.trim() || !code.trim()) {
       setError("请填写服务器地址、邮箱和验证码");
       return;
     }
     setSubmitting(true);
     try {
-      const info = await probeServer(baseUrl, false);
+      const info = await probeServer(baseUrl, allowInsecureLan);
       await mobileAuthApi.verify(info.baseUrl, email.trim().toLowerCase(), code.trim());
       router.replace({
         pathname: "/(auth)/login",
-        params: { serverUrl: info.baseUrl, email: email.trim().toLowerCase() },
+        params: {
+          serverUrl: info.baseUrl,
+          email: email.trim().toLowerCase(),
+          allowInsecureLan: allowInsecureLan || /^http:\/\//i.test(info.baseUrl) ? "1" : "0",
+        },
       });
     } catch (err) {
       if (err instanceof ApiError && err.status === 429) {
@@ -54,6 +76,32 @@ export default function VerifyScreen() {
       setError(err instanceof Error ? err.message : "验证失败");
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleResend = async () => {
+    if (resending || submitting || resendCooldown > 0 || retryCountdown > 0) return;
+    setError("");
+    setNotice("");
+    if (!baseUrl.trim() || !email.trim()) {
+      setError("请填写服务器地址和注册邮箱");
+      return;
+    }
+    setResending(true);
+    try {
+      const info = await probeServer(baseUrl, allowInsecureLan);
+      setBaseUrl(info.baseUrl);
+      const res = await resendVerificationCode(info.baseUrl, email.trim().toLowerCase());
+      setNotice(res.message ?? "验证码已重新发送，请查收邮箱");
+      setResendCooldown(60);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429) {
+        const waitSec = err.retryAfterSec ?? 60;
+        setResendCooldown(waitSec);
+      }
+      setError(err instanceof Error ? err.message : "重新发送验证码失败");
+    } finally {
+      setResending(false);
     }
   };
 
@@ -87,6 +135,27 @@ export default function VerifyScreen() {
             ]}
           />
 
+          <View
+            style={[
+              styles.lanRow,
+              { backgroundColor: palette.surfaceSubtle, borderColor: palette.layoutBorder },
+            ]}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.lanTitle, { color: palette.ink }]}>
+                允许局域网 HTTP（仅私网 / .ts.net）
+              </Text>
+              <Text style={[styles.lanSub, { color: palette.muted }]}>
+                公网域名仍强制 HTTPS，仅限内网自测或 Tailscale 使用
+              </Text>
+            </View>
+            <Switch
+              value={allowInsecureLan}
+              onValueChange={setAllowInsecureLan}
+              trackColor={{ false: palette.uiBorder, true: palette.warn }}
+            />
+          </View>
+
           <Text style={[styles.label, { color: palette.ink }]}>邮箱</Text>
           <TextInput
             value={email}
@@ -113,6 +182,7 @@ export default function VerifyScreen() {
             ]}
           />
 
+          {notice ? <Text style={[styles.okText, { color: palette.ok }]}>{notice}</Text> : null}
           {error ? <Text style={[styles.error, { color: palette.danger }]}>{error}</Text> : null}
 
           <Pressable
@@ -137,6 +207,30 @@ export default function VerifyScreen() {
                 ]}
               >
                 {retryCountdown > 0 ? `请等待 ${retryCountdown}s` : "完成邮箱验证"}
+              </Text>
+            )}
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            disabled={resending || submitting || resendCooldown > 0 || retryCountdown > 0}
+            onPress={() => void handleResend()}
+            style={[
+              styles.resendBtn,
+              {
+                backgroundColor: palette.btnSecondaryBg,
+                borderColor: palette.btnSecondaryBorder,
+                opacity: resending || resendCooldown > 0 || retryCountdown > 0 ? 0.65 : 1,
+              },
+            ]}
+          >
+            {resending ? (
+              <ActivityIndicator size="small" color={palette.btnSecondaryFg} />
+            ) : (
+              <Text style={[styles.resendText, { color: palette.btnSecondaryFg }]}>
+                {resendCooldown > 0
+                  ? `重新发送验证码 (${resendCooldown}s)`
+                  : "重新发送验证码"}
               </Text>
             )}
           </Pressable>
@@ -172,6 +266,18 @@ const styles = StyleSheet.create({
     fontSize: 15,
   },
   mono: { fontFamily: MONO_FONT, fontSize: 14 },
+  lanRow: {
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  lanTitle: { fontSize: 13, fontWeight: "700" },
+  lanSub: { fontSize: 12, marginTop: 2 },
+  okText: { fontSize: 13, fontWeight: "600" },
   error: { fontSize: 13, fontWeight: "600" },
   submitBtn: {
     minHeight: 48,
@@ -181,4 +287,12 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   submitText: { fontSize: 15, fontWeight: "700" },
+  resendBtn: {
+    minHeight: 44,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  resendText: { fontSize: 14, fontWeight: "700" },
 });

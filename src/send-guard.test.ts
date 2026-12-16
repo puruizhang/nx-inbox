@@ -16,6 +16,7 @@ type StoreCalls = {
   begin: Array<[string, string]>;
   complete: Array<[string, string, string]>;
   abort: Array<[string, string]>;
+  unknown: Array<[string, string]>;
   sentId: Array<[string, string]>;
   submissions: Array<[string, string]>;
   mailboxSubmissions: Array<[string, string]>;
@@ -135,6 +136,7 @@ function buildGuard(options: {
     begin: [],
     complete: [],
     abort: [],
+    unknown: [],
     sentId: [],
     submissions: [],
     mailboxSubmissions: [],
@@ -164,6 +166,9 @@ function buildGuard(options: {
       },
       abortSend(owner, draftId) {
         calls.abort.push([owner, draftId]);
+      },
+      markSendUnknown(owner, draftId) {
+        calls.unknown.push([owner, draftId]);
       },
       sentProviderMessageId(owner, draftId) {
         calls.sentId.push([owner, draftId]);
@@ -294,7 +299,7 @@ test("a draft stuck in sending returns send_in_progress without calling the tran
   assert.equal(calls.begin.length, 0);
 });
 
-test("a transport failure restores prepared state and reports send_failed", async () => {
+test("a definite pre-submit transport failure restores prepared state and reports send_failed", async () => {
   const { guard, calls } = buildGuard({
     store: { beginResults: [{ kind: "begin" }] },
     sends: [],
@@ -302,7 +307,7 @@ test("a transport failure restores prepared state and reports send_failed", asyn
   const outcome = await guard.submit(
     baseInput({
       transport: async () => {
-        throw new Error("connection refused");
+        throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" });
       },
     }),
   );
@@ -312,6 +317,67 @@ test("a transport failure restores prepared state and reports send_failed", asyn
     message: "SMTP 提交失败，草稿已恢复待确认状态，可以重新确认",
   });
   assert.deepEqual(calls.abort, [["user-a", "draft_1"]]);
+});
+
+test("an ambiguous transport failure locks the draft as send_unknown instead of rolling back", async () => {
+  const { guard, calls } = buildGuard({
+    store: { beginResults: [{ kind: "begin" }] },
+    sends: [],
+  });
+  const outcome = await guard.submit(
+    baseInput({
+      transport: async () => {
+        throw Object.assign(new Error("socket timed out after DATA"), { code: "ETIMEDOUT" });
+      },
+    }),
+  );
+  assert.equal(outcome.kind, "send-unknown");
+  assert.deepEqual(calls.abort, []);
+  assert.deepEqual(calls.unknown, [["user-a", "draft_1"]]);
+
+  for (const ambiguousError of [
+    Object.assign(new Error("Connection closed unexpectedly"), { code: "ECONNECTION", command: "CONN" }),
+    Object.assign(new Error("socket reset"), { code: "ESOCKET", originalCode: "ECONNRESET", command: "CONN" }),
+    Object.assign(new Error("socket timeout"), { code: "ETIMEDOUT", command: "CONN" }),
+  ]) {
+    const { guard: g, calls: c } = buildGuard({ store: { beginResults: [{ kind: "begin" }] }, sends: [] });
+    const res = await g.submit(baseInput({ transport: async () => { throw ambiguousError; } }));
+    assert.equal(res.kind, "send-unknown");
+    assert.deepEqual(c.abort, []);
+    assert.deepEqual(c.unknown, [["user-a", "draft_1"]]);
+  }
+
+  const { guard: refusedGuard, calls: refusedCalls } = buildGuard({
+    store: { beginResults: [{ kind: "begin" }] },
+    sends: [],
+  });
+  const refusedOutcome = await refusedGuard.submit(
+    baseInput({
+      transport: async () => {
+        throw Object.assign(new Error("connect ECONNREFUSED"), {
+          code: "ESOCKET",
+          originalCode: "ECONNREFUSED",
+          command: "CONN",
+        });
+      },
+    }),
+  );
+  assert.equal(refusedOutcome.kind, "rejected");
+  assert.deepEqual(refusedCalls.abort, [["user-a", "draft_1"]]);
+  assert.deepEqual(refusedCalls.unknown, []);
+});
+
+test("a draft in send_unknown returns send-unknown without calling the transport", async () => {
+  const sends: OutgoingMail[] = [];
+  const { guard, calls } = buildGuard({
+    store: { beginResults: [] },
+    sends,
+  });
+  const draft = { ...snapshot(), status: "send_unknown" as const };
+  const outcome = await guard.submit(baseInput({ draft }));
+  assert.deepEqual(outcome, { kind: "send-unknown" });
+  assert.equal(sends.length, 0);
+  assert.equal(calls.begin.length, 0);
 });
 
 test("stub mailboxes are rejected before the transport runs", async () => {
@@ -479,6 +545,7 @@ test("submissions older than the rolling window no longer count against the quot
     begin: [],
     complete: [],
     abort: [],
+    unknown: [],
     sentId: [],
     submissions,
     mailboxSubmissions: [],
@@ -499,6 +566,7 @@ test("submissions older than the rolling window no longer count against the quot
       },
       completeSend: () => undefined,
       abortSend: () => undefined,
+      markSendUnknown: () => undefined,
       sentProviderMessageId: () => "smtp-1",
       submissionsSince: (_owner, since) => {
         submissions.push(["user-a", since.toISOString()]);
@@ -736,6 +804,46 @@ test("a connection quota replaces the global hourly cap and counts that connecti
     baseInput({ mailboxQuota: { hourlyLimit: 2, key: "box-conn" } }, sends),
   );
   assert.equal(open.kind, "sent");
+});
+
+test("reviewOnTopic unavailable fails closed by default and allows only with reviewFailOpen", async () => {
+  const sends: OutgoingMail[] = [];
+  const audits: Array<{ action: string; actor: string; metadata: Record<string, unknown> }> = [];
+  const { guard } = buildGuard({
+    store: { beginResults: [{ kind: "begin" }] },
+    sends,
+    audits,
+  });
+  const blocked = await guard.submit(
+    baseInput(
+      {
+        reviewOnTopic: async () => "unavailable",
+      },
+      sends,
+    ),
+  );
+  assert.deepEqual(blocked, {
+    kind: "rejected",
+    code: "llm_review_unavailable",
+    message: "出站审校服务当前不可用，已暂停提交，请稍后重试",
+  });
+  assert.equal(sends.length, 0);
+  assert.equal(
+    audits.some((row) => row.action === "send_rejected" && row.metadata.reason === "llm_review_unavailable"),
+    true,
+  );
+
+  const allowed = await guard.submit(
+    baseInput(
+      {
+        reviewOnTopic: async () => "unavailable",
+        reviewFailOpen: true,
+      },
+      sends,
+    ),
+  );
+  assert.deepEqual(allowed, { kind: "sent", providerMessageId: "smtp-1" });
+  assert.equal(sends.length, 1);
 });
 
 test("hourly limit parsing defaults to 20 and refuses invalid values", () => {

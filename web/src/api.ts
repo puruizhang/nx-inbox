@@ -7,6 +7,8 @@ export type Mailbox = {
   enabled?: boolean;
   connectionId?: string;
   folderRole?: "inbox" | "sent" | "archive" | "junk" | "drafts" | "other";
+  signature?: string;
+  signatureEnabled?: boolean;
 };
 export type Attachment = {
   name: string;
@@ -88,12 +90,13 @@ export type Draft = {
   status: string;
   expiresAt: string;
   dryRun: boolean;
+  replyToMessageId?: string;
+  inReplyTo?: string;
+  references?: string[];
+  threadId?: string;
   rejectReason?: string | null;
   ownerEmail?: string;
 };
-export function token() {
-  return localStorage.getItem("nx-inbox-read-token") ?? "";
-}
 const publicBase = import.meta.env.BASE_URL.replace(/\/$/, "");
 export function publicUrl(path: string) {
   return `${publicBase}${path.startsWith("/") ? path : `/${path}`}`;
@@ -109,6 +112,7 @@ export type AccessConfig = {
   mcpUrl: string;
   authorizationHeader: string;
   accessToken: string;
+  mcpDirectSend?: boolean;
   scopes: string[];
 };
 export type SyncStatus = {
@@ -119,15 +123,6 @@ export type SyncStatus = {
   backfillCompleted: boolean;
   fromCache: boolean;
 };
-export function sendToken() {
-  return localStorage.getItem("nx-inbox-send-token") ?? "";
-}
-export function setToken(value: string, send = false) {
-  localStorage.setItem(
-    send ? "nx-inbox-send-token" : "nx-inbox-read-token",
-    value,
-  );
-}
 export function protocolLabel(provider: string): string {
   if (provider === "imap") return "IMAP";
   if (provider === "outlook" || provider === "microsoft") return "Microsoft 365";
@@ -158,13 +153,12 @@ export function invalidateMailboxListCache() {
 export async function api<T>(
   path: string,
   init: RequestInit = {},
-  useSend = false,
 ): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
   if (method !== "GET" && (path.startsWith("/api/auth/") || path.startsWith("/api/account/"))) {
     shortGetCache.clear();
   }
-  const dedupeKey = method === "GET" && path === "/api/mail/mailboxes" ? `${path}:${useSend ? "s" : "r"}` : null;
+  const dedupeKey = method === "GET" && path === "/api/mail/mailboxes" ? path : null;
   if (dedupeKey) {
     const cached = shortGetCache.get(dedupeKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -175,19 +169,17 @@ export async function api<T>(
     }
   }
   const run = (async () => {
-    const auth = useSend ? sendToken() || token() : token();
     const res = await fetch(publicUrl(path), {
       ...init,
       headers: {
         "content-type": "application/json",
-        ...(auth ? { authorization: `Bearer ${auth}` } : {}),
         ...(init.headers ?? {}),
       },
       credentials: "include",
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      if (res.status === 401 || res.status === 403)
+      if (res.status === 401)
         window.dispatchEvent(new CustomEvent("nx-inbox-auth-error"));
       throw Object.assign(new Error(data.message || data.error || "请求失败"), {
         status: res.status,
@@ -208,12 +200,12 @@ export async function api<T>(
   return run;
 }
 export async function downloadFile(path: string): Promise<{ blob: Blob; filename: string }> {
-  const auth = token();
   const res = await fetch(publicUrl(path), {
-    headers: auth ? { authorization: `Bearer ${auth}` } : {},
     credentials: "include",
   });
   if (!res.ok) {
+    if (res.status === 401)
+      window.dispatchEvent(new CustomEvent("nx-inbox-auth-error"));
     const data = await res.json().catch(() => ({}));
     throw Object.assign(new Error(data.message || data.error || "下载失败"), {
       status: res.status,

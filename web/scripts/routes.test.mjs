@@ -69,17 +69,19 @@ test("visual tokens use Nx teal and honor reduced motion", () => {
   assert.match(styleSource, /@media\(prefers-reduced-motion:reduce\)/);
 });
 
-test("access policy pages are declared before the mail id catch-all", () => {
+test("access policy and settings pages are declared before the mail id catch-all", () => {
   for (const path of [
     "/settings/send",
     "/settings/tokens",
     "/settings/members",
     "/settings/webhooks",
+    "/settings/devices",
     "/mail/approvals",
     "/mail/approvals/:draftId",
   ]) {
     assert.ok(paths.includes(path), path);
   }
+  assert.ok(paths.indexOf("/settings/devices") < paths.indexOf("/:pathMatch(.*)*"));
   assert.ok(paths.indexOf("/mail/approvals") < paths.indexOf("/mail/:id"));
   assert.ok(paths.indexOf("/mail/approvals/:draftId") < paths.indexOf("/mail/:id"));
 });

@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import {
   buildSandboxedMailHtml,
   canDownloadAttachment,
+  createIdempotencyKey,
   isAllowedExternalUrl,
+  purgeCachedAttachments,
   validateDraftAttachments,
 } from "../mail/mail-utils.ts";
 import { computeCodeChallenge, generateCodeVerifier } from "../auth/pkce.ts";
@@ -129,4 +131,70 @@ test("computeCodeChallenge matches official RFC 7636 Appendix B test vector and 
   assert.match(generated, /^[A-Za-z0-9_-]{43,128}$/);
   const nodeExpected = createHash("sha256").update(generated).digest("base64url");
   assert.equal(computeCodeChallenge(generated), nodeExpected);
+});
+
+test("generateCodeVerifier and createIdempotencyKey require CSPRNG, support expo-crypto fallback, and never fall back to Math.random", () => {
+  const origRandom = Math.random;
+  let mathRandomCalled = false;
+  Math.random = () => {
+    mathRandomCalled = true;
+    return 0.5;
+  };
+
+  const origCryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  try {
+    // 1. Removing globalThis.crypto when expo-crypto native module is unavailable in Node MUST throw.
+    Object.defineProperty(globalThis, "crypto", { value: undefined, configurable: true });
+    assert.throws(() => generateCodeVerifier(), /CSPRNG unavailable/);
+    assert.throws(() => createIdempotencyKey(), /CSPRNG unavailable/);
+    assert.equal(mathRandomCalled, false);
+
+    // 2. When expo-crypto's getRandomBytes is provided (Hermes fallback), both succeed without Math.random.
+    const expoCryptoMock = {
+      getRandomBytes(len: number) {
+        return Uint8Array.from({ length: len }, (_, i) => (i * 17 + 31) & 0xff);
+      },
+    };
+    const verifier = generateCodeVerifier(32, { cryptoObj: null, expoCrypto: expoCryptoMock });
+    assert.match(verifier, /^[A-Za-z0-9_-]{43}$/);
+
+    const idemKey = createIdempotencyKey({ cryptoObj: null, expoCrypto: expoCryptoMock });
+    assert.match(
+      idemKey,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    assert.equal(mathRandomCalled, false);
+  } finally {
+    Math.random = origRandom;
+    if (origCryptoDescriptor) {
+      Object.defineProperty(globalThis, "crypto", origCryptoDescriptor);
+    }
+  }
+});
+
+test("purgeCachedAttachments removes only nx_att_* temp files across cache and document directories", async () => {
+  const deletedUris: string[] = [];
+  const count = await purgeCachedAttachments({
+    cacheDirectory: "file:///tmp/cache/",
+    documentDirectory: "file:///tmp/docs",
+    async readDirectoryAsync(dirUri: string) {
+      if (dirUri === "file:///tmp/cache/") {
+        return ["nx_att_1001_invoice.pdf", "other_cache.json", "nx_att_1002_photo.png"];
+      }
+      if (dirUri === "file:///tmp/docs/") {
+        return ["nx_att_1003_note.txt", "nx_inbox_mobile.db"];
+      }
+      return [];
+    },
+    async deleteAsync(fileUri: string) {
+      deletedUris.push(fileUri);
+    },
+  });
+
+  assert.equal(count, 3);
+  assert.deepEqual(deletedUris, [
+    "file:///tmp/cache/nx_att_1001_invoice.pdf",
+    "file:///tmp/cache/nx_att_1002_photo.png",
+    "file:///tmp/docs/nx_att_1003_note.txt",
+  ]);
 });

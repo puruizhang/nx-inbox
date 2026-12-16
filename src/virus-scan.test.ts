@@ -51,6 +51,65 @@ test("ClamAV INSTREAM reports infection and a dead scanner does not throw", asyn
   delete process.env.CLAMAV_PORT;
 });
 
+test("ClamAV scanner aborts oversized clamd responses above 8 KiB", async () => {
+  const sockets: Socket[] = [];
+  const server: Server = createServer((socket) => {
+    sockets.push(socket);
+    socket.on("data", () => {
+      socket.write("A".repeat(16 * 1024));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const scanner = new ClamAvScanner("127.0.0.1", port, 2000);
+    const verdict = await scanner.scan(Buffer.from("small"));
+    assert.equal(verdict.status, "unavailable");
+    assert.equal(verdict.signature, "response_too_large");
+  } finally {
+    server.close();
+    for (const socket of sockets) socket.destroy();
+  }
+});
+
+test("ClamAV scanner scans 8-10 MiB attachments and rejects >10 MiB without connecting", async () => {
+  const sockets: Socket[] = [];
+  let connections = 0;
+  const server: Server = createServer((socket) => {
+    connections += 1;
+    sockets.push(socket);
+    let tail = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      const combined = Buffer.concat([tail, chunk]);
+      tail = combined.subarray(Math.max(0, combined.length - 4));
+      if (tail.equals(Buffer.alloc(4))) {
+        socket.end("stream: OK\0");
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const scanner = new ClamAvScanner("127.0.0.1", port, 5000);
+    const nineMib = await scanner.scan(Buffer.alloc(9 * 1024 * 1024, 0x61));
+    assert.deepEqual(nineMib, { status: "clean", engine: "clamav" });
+    const exactLimit = await scanner.scan(Buffer.alloc(10 * 1024 * 1024, 0x62));
+    assert.deepEqual(exactLimit, { status: "clean", engine: "clamav" });
+    assert.equal(connections, 2);
+
+    const overLimit = await scanner.scan(Buffer.alloc(10 * 1024 * 1024 + 1, 0x63));
+    assert.deepEqual(overLimit, {
+      status: "unavailable",
+      engine: "clamav",
+      signature: "too_large",
+    });
+    assert.equal(connections, 2);
+  } finally {
+    server.close();
+    for (const socket of sockets) socket.destroy();
+  }
+});
+
 after(() => {
   delete process.env.CLAMAV_HOST;
   delete process.env.CLAMAV_PORT;

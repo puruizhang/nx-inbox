@@ -46,21 +46,21 @@ export async function reviewOutboundDraft(
   const base = (process.env.NX_INBOX_LLM_BASE_URL ?? "").trim().replace(/\/$/, "");
   const model = (process.env.NX_INBOX_LLM_MODEL ?? "").trim();
   const apiKey = (process.env.NX_INBOX_LLM_API_KEY ?? "").trim();
-  let source = "";
-  if (draft.replyToMessageId) {
-    source = (await readSource(draft.replyToMessageId, draft.mailboxId)) ?? "";
-  }
-  const prompt = [
-    "判断「回信」是否答非所问。",
-    "若提供了「来信摘录」，看回信有没有回应来信里的问题。",
-    "若没有来信摘录，只看回信是否与它自己的主题明显无关。",
-    '只输出 JSON：{"onTopic":true} 或 {"onTopic":false}。不要输出正文。',
-    "",
-    `主题：${draft.subject}`,
-    `回信：${draft.text}`,
-    source ? `来信摘录：${source.slice(0, 1200)}` : "来信摘录：（无）",
-  ].join("\n");
   try {
+    let source = "";
+    if (draft.replyToMessageId) {
+      source = (await readSource(draft.replyToMessageId, draft.mailboxId)) ?? "";
+    }
+    const prompt = [
+      "判断「回信」是否答非所问。",
+      "若提供了「来信摘录」，看回信有没有回应来信里的问题。",
+      "若没有来信摘录，只看回信是否与它自己的主题明显无关。",
+      '只输出 JSON：{"onTopic":true} 或 {"onTopic":false}。不要输出正文。',
+      "",
+      `主题：${draft.subject}`,
+      `回信：${draft.text}`,
+      source ? `来信摘录：${source.slice(0, 1200)}` : "来信摘录：（无）",
+    ].join("\n");
     const response = await fetchImpl(`${base}/chat/completions`, {
       method: "POST",
       headers: {

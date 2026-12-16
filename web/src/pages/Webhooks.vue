@@ -49,9 +49,10 @@ const EVENT_LABELS: Record<string, string> = {
   "webhook.test": "测试推送",
 };
 
+type MailboxOption = Pick<Mailbox, "id" | "address"> & { shared?: boolean };
 const webhooks = ref<WebhookItem[]>([]);
 const deliveries = ref<DeliveryItem[]>([]);
-const mailboxes = ref<Array<Pick<Mailbox, "id" | "address">>>([]);
+const mailboxes = ref<MailboxOption[]>([]);
 
 const editingId = ref<string | null>(null);
 const name = ref("");
@@ -74,7 +75,9 @@ function formatTime(value: string) {
 }
 
 function mailboxLabel(id: string) {
-  return mailboxes.value.find((box) => box.id === id)?.address ?? id;
+  const box = mailboxes.value.find((item) => item.id === id);
+  if (!box) return id;
+  return box.shared ? `${box.address}（共享）` : box.address;
 }
 
 function payloadLabel(hook: WebhookItem) {
@@ -112,11 +115,21 @@ function startEdit(hook: WebhookItem) {
 async function load() {
   const [hookResult, mailboxResult] = await Promise.all([
     api<{ webhooks: WebhookItem[]; deliveries: DeliveryItem[] }>("/api/account/webhooks"),
-    api<{ mailboxes: typeof mailboxes.value; oauth?: typeof mailboxes.value }>("/api/account/mailboxes"),
+    api<{ mailboxes: MailboxOption[]; oauth?: MailboxOption[]; shared?: MailboxOption[] }>("/api/account/mailboxes"),
   ]);
   webhooks.value = hookResult.webhooks;
   deliveries.value = hookResult.deliveries;
-  mailboxes.value = [...mailboxResult.mailboxes, ...(mailboxResult.oauth ?? [])];
+  const combined = [
+    ...mailboxResult.mailboxes,
+    ...(mailboxResult.oauth ?? []),
+    ...(mailboxResult.shared ?? []).map((item) => ({ ...item, shared: true })),
+  ];
+  const seen = new Set<string>();
+  mailboxes.value = combined.filter((box) => {
+    if (!box.id || seen.has(box.id)) return false;
+    seen.add(box.id);
+    return true;
+  });
 }
 
 async function saveWebhook() {
@@ -258,6 +271,7 @@ onMounted(() => {
     <router-link to="/settings/mailboxes">邮箱连接</router-link>
     <router-link to="/settings/tokens">访问令牌</router-link>
     <router-link to="/settings/webhooks">Webhook</router-link>
+    <router-link to="/settings/devices">移动设备</router-link>
     <router-link v-if="isAdmin" to="/settings/send">发送策略</router-link>
     <router-link v-if="isAdmin" to="/settings/members">成员</router-link>
   </nav>
@@ -305,7 +319,7 @@ onMounted(() => {
     <fieldset class="stack-field">
       <legend>监听邮箱范围（全部不勾选 = 监听当前账号全部已启用邮箱）</legend>
       <label v-for="box in mailboxes" :key="box.id" class="confirm">
-        <input v-model="selectedMailboxes" type="checkbox" :value="box.id" />{{ box.address }}
+        <input v-model="selectedMailboxes" type="checkbox" :value="box.id" />{{ box.address }}<span v-if="box.shared" class="badge tone-slate">共享</span>
       </label>
       <p v-if="!mailboxes.length" class="page-note">尚未连接邮箱；连上邮箱后将自动开始监听。</p>
     </fieldset>

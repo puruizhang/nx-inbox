@@ -426,4 +426,279 @@ describe("MailCache fast first-page & 30-day background sync", () => {
       cache.close();
     }
   });
+
+  it("enforces registry authorization in listThread and read, isolates inFlightRead, and supports invalidateUserConnection", async () => {
+    const nowMs = Date.parse("2026-12-10T00:00:00.000Z");
+    const connA = new MockRemoteProvider("imap", "conn-a", [
+      {
+        id: "conn-a-msg-1",
+        mailboxId: "conn-a-SU5CT1g",
+        subject: "A thread 1",
+        from: "a1@example.test",
+        receivedAt: new Date(nowMs - 120_000).toISOString(),
+        labels: ["INBOX"],
+        unread: true,
+        conversationId: "conv-a",
+      },
+      {
+        id: "conn-a-msg-2",
+        mailboxId: "conn-a-SU5CT1g",
+        subject: "Re: A thread 1",
+        from: "a2@example.test",
+        receivedAt: new Date(nowMs - 60_000).toISOString(),
+        labels: ["INBOX"],
+        unread: false,
+        conversationId: "conv-a",
+      },
+    ]);
+    const connB = new MockRemoteProvider("outlook", "conn-b", [
+      {
+        id: "conn-b-msg-1",
+        mailboxId: "conn-b-SU5CT1g",
+        subject: "B secret thread 1",
+        from: "b1@example.test",
+        receivedAt: new Date(nowMs - 120_000).toISOString(),
+        labels: ["INBOX"],
+        unread: true,
+        conversationId: "conv-b",
+      },
+      {
+        id: "conn-b-msg-2",
+        mailboxId: "conn-b-SU5CT1g",
+        subject: "Re: B secret thread 1",
+        from: "b2@example.test",
+        receivedAt: new Date(nowMs - 60_000).toISOString(),
+        labels: ["INBOX"],
+        unread: false,
+        conversationId: "conv-b",
+      },
+    ]);
+    // Provider whose messageId does not start with connectionId or kind, forcing connectionId === "" when mailboxId is omitted
+    const opaqueSecret: MessageSummary = {
+      id: "opaque-b-msg-99",
+      mailboxId: "conn-b-SU5CT1g",
+      subject: "Opaque secret",
+      from: "secret@example.test",
+      receivedAt: new Date(nowMs - 30_000).toISOString(),
+      labels: ["INBOX"],
+      unread: true,
+    };
+    class OpaqueMockProvider extends MockRemoteProvider {
+      override matchesMailbox(mailboxId: string): boolean {
+        return mailboxId.startsWith("conn-b-") || mailboxId === "opaque-b-msg-99";
+      }
+    }
+    const connBOpaque = new OpaqueMockProvider("outlook", "conn-b", [...connB.messages, opaqueSecret]);
+    connBOpaque.delayMs = 20;
+
+    const fullRegistry = new ProviderRegistry([], false, false, [connA, connBOpaque]);
+    const restrictedRegistry = new ProviderRegistry([], false, false, [connA]);
+    const cache = await MailCache.open(":memory:", { now: () => new Date(nowMs) });
+
+    try {
+      // Populate SQLite cache for user-1 and user-2 across both connections
+      await cache.search("user-1", fullRegistry, { query: "" });
+      await cache.search("user-2", fullRegistry, { query: "" });
+      await cache.waitForIdle();
+
+      // listThread must not leak conn-b cached rows to restrictedRegistry (both without and with mailboxId)
+      const unauthThreadNoBox = await cache.listThread("user-1", restrictedRegistry, "conn-b-msg-1");
+      assert.deepEqual(unauthThreadNoBox, []);
+      await assert.rejects(
+        () => cache.listThread("user-1", restrictedRegistry, "conn-b-msg-1", "conn-b-SU5CT1g"),
+        /unknown mailbox/,
+      );
+      // Authorized connection still serves thread from SQLite
+      const authThread = await cache.listThread("user-1", restrictedRegistry, "conn-a-msg-1");
+      assert.equal(authThread.length, 2);
+      assert.equal(connA.threadCalls, 0);
+
+      // read without mailboxId caches conn-b message for fullRegistry, but must NOT serve to restrictedRegistry
+      const readFull = await cache.read("user-1", fullRegistry, "conn-b-msg-1");
+      assert.equal(readFull?.id, "conn-b-msg-1");
+      const callsAfterFirstRead = connBOpaque.readCalls;
+      const readFullCached = await cache.read("user-1", fullRegistry, "conn-b-msg-1");
+      assert.equal(readFullCached?.id, "conn-b-msg-1");
+      assert.equal(connBOpaque.readCalls, callsAfterFirstRead);
+
+      const readRestricted = await cache.read("user-1", restrictedRegistry, "conn-b-msg-1");
+      assert.equal(readRestricted, null);
+      await assert.rejects(
+        () => cache.read("user-1", restrictedRegistry, "conn-b-msg-1", "conn-b-SU5CT1g"),
+        /unknown mailbox/,
+      );
+      // fullRegistry cache entry must remain intact after restrictedRegistry miss
+      const readFullStillCached = await cache.read("user-1", fullRegistry, "conn-b-msg-1");
+      assert.equal(readFullStillCached?.id, "conn-b-msg-1");
+      assert.equal(connBOpaque.readCalls, callsAfterFirstRead);
+
+      // Concurrent read without mailboxId across fullRegistry and restrictedRegistry must not share "" inFlightRead
+      const opaqueRestricted = new ProviderRegistry([], false, false, [connA]);
+      const [concurrentFull, concurrentRestricted] = await Promise.all([
+        cache.read("user-1", fullRegistry, "opaque-b-msg-99"),
+        cache.read("user-1", opaqueRestricted, "opaque-b-msg-99"),
+      ]);
+      assert.equal(concurrentFull?.id, "opaque-b-msg-99");
+      assert.equal(concurrentRestricted, null);
+
+      // Read conn-a and conn-b for user-1 and conn-b for user-2 before invalidateUserConnection
+      await cache.read("user-1", fullRegistry, "conn-a-msg-1", "conn-a-SU5CT1g");
+      await cache.read("user-2", fullRegistry, "conn-b-msg-1", "conn-b-SU5CT1g");
+
+      cache.invalidateUserConnection("user-1", "conn-b");
+
+      // user-1's conn-b cache (SQLite + readCache) is evicted
+      assert.equal(cache.getSyncStatus("user-1", "conn-b-SU5CT1g"), null);
+      assert.equal(cache.getCachedMessageSummary("user-1", "conn-b-msg-1"), null);
+      const readsBeforeRevokedRefetch = connBOpaque.readCalls;
+      await cache.read("user-1", fullRegistry, "conn-b-msg-1");
+      assert.equal(connBOpaque.readCalls, readsBeforeRevokedRefetch + 1);
+
+      // user-1's conn-a and user-2's conn-b remain intact
+      assert.notEqual(cache.getSyncStatus("user-1", "conn-a-SU5CT1g"), null);
+      assert.notEqual(cache.getSyncStatus("user-2", "conn-b-SU5CT1g"), null);
+      const user2ReadsBeforeCachedCheck = connBOpaque.readCalls;
+      const user2CachedRead = await cache.read("user-2", fullRegistry, "conn-b-msg-1", "conn-b-SU5CT1g");
+      assert.equal(user2CachedRead?.id, "conn-b-msg-1");
+      assert.equal(connBOpaque.readCalls, user2ReadsBeforeCachedCheck);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it("scopes searchAcrossProviders to each provider primary inbox without duplicating or leaking non-inbox folders", async () => {
+    const nowMs = Date.parse("2026-12-10T00:00:00.000Z");
+    const inboxId = "graph-conn-Zm9sZGVyQQ";
+    const archiveId = "graph-conn-Zm9sZGVyQg";
+    const sentId = "graph-conn-c2VudA";
+
+    class OpaqueGraphLikeProvider implements Provider {
+      readonly kind = "outlook" as const;
+      readonly searchedMailboxes: Array<string | undefined> = [];
+
+      cacheConnectionId(): string {
+        return "graph-conn";
+      }
+
+      matchesMailbox(mailboxId: string): boolean {
+        return mailboxId.startsWith("graph-conn-");
+      }
+
+      // Intentionally omits defaultMailboxId(), matching GraphProvider
+
+      async listMailboxes(): Promise<Mailbox[]> {
+        return [
+          {
+            id: inboxId,
+            displayName: "Inbox",
+            address: "owner@tenant.example",
+            provider: "outlook",
+            status: "connected",
+            connectionId: "graph-conn",
+            folderRole: "inbox",
+          },
+          {
+            id: archiveId,
+            displayName: "Archive",
+            address: "owner@tenant.example",
+            provider: "outlook",
+            status: "connected",
+            connectionId: "graph-conn",
+            folderRole: "archive",
+          },
+          {
+            id: sentId,
+            displayName: "Sent Items",
+            address: "owner@tenant.example",
+            provider: "outlook",
+            status: "connected",
+            connectionId: "graph-conn",
+            folderRole: "sent",
+          },
+        ];
+      }
+
+      async search(_query: string, mailboxId?: string): Promise<MessageSummary[]> {
+        this.searchedMailboxes.push(mailboxId);
+        if (mailboxId === archiveId) {
+          return [
+            {
+              id: "graph-conn-msg-arch-1",
+              mailboxId: archiveId,
+              subject: "Old Archived Item",
+              from: "archive@tenant.example",
+              receivedAt: new Date(nowMs - 200_000).toISOString(),
+              labels: ["Archive"],
+              unread: false,
+            },
+          ];
+        }
+        if (mailboxId === sentId) {
+          return [
+            {
+              id: "graph-conn-msg-sent-1",
+              mailboxId: sentId,
+              subject: "Sent Report",
+              from: "owner@tenant.example",
+              receivedAt: new Date(nowMs - 150_000).toISOString(),
+              labels: ["Sent Items"],
+              unread: false,
+            },
+          ];
+        }
+        return [
+          {
+            id: "graph-conn-msg-in-1",
+            mailboxId: mailboxId ?? inboxId,
+            subject: "Inbox Welcome",
+            from: "sender@tenant.example",
+            receivedAt: new Date(nowMs - 60_000).toISOString(),
+            labels: ["Inbox"],
+            unread: true,
+          },
+        ];
+      }
+
+      async read(): Promise<Message | null> {
+        return null;
+      }
+
+      async organize(): Promise<void> {}
+    }
+
+    const graphLike = new OpaqueGraphLikeProvider();
+    const registry = new ProviderRegistry([], false, false, [graphLike]);
+    const cache = await MailCache.open(":memory:", { now: () => new Date(nowMs) });
+
+    try {
+      // Cache non-Inbox folders first
+      const archiveRes = await cache.search("user-1", registry, { query: "", mailboxId: archiveId });
+      assert.equal(archiveRes.messages.length, 1);
+      const sentRes = await cache.search("user-1", registry, { query: "", mailboxId: sentId });
+      assert.equal(sentRes.messages.length, 1);
+
+      // Now search All Mail (no mailboxId) and Inbox explicitly
+      const allMail1 = await cache.search("user-1", registry, { query: "" });
+      const inboxOnly = await cache.search("user-1", registry, { query: "", mailboxId: inboxId });
+      const allMail2 = await cache.search("user-1", registry, { query: "" });
+
+      assert.deepEqual(
+        allMail1.messages.map((m) => m.id),
+        ["graph-conn-msg-in-1"],
+      );
+      assert.deepEqual(
+        inboxOnly.messages.map((m) => m.id),
+        ["graph-conn-msg-in-1"],
+      );
+      assert.deepEqual(
+        allMail2.messages.map((m) => m.id),
+        ["graph-conn-msg-in-1"],
+      );
+      assert.equal(allMail2.messages[0].mailboxId, inboxId);
+      assert.ok(graphLike.searchedMailboxes.includes(inboxId));
+      assert.equal(graphLike.searchedMailboxes.filter((id) => id === inboxId).length, 1);
+    } finally {
+      cache.close();
+    }
+  });
 });

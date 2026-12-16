@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { api, downloadFile, formatBytes, type Mailbox, type Message, type ThreadMessage } from "../api";
+import { api, downloadFile, formatBytes, type Attachment, type Mailbox, type Message, type ThreadMessage } from "../api";
 import { createIdempotencyKey } from "../idempotency";
 import {
   evictCachedMessage,
@@ -347,12 +347,16 @@ async function calendarReply(response: "accept" | "decline" | "tentative") {
 
 function reply() {
   if (!message.value) return;
+  const subject = /^(re|回复)\s*[:：]/i.test(message.value.subject)
+    ? message.value.subject
+    : `Re: ${message.value.subject}`;
   sessionStorage.setItem(
     "nx-inbox-reply",
     JSON.stringify({
       mailboxId: message.value.mailboxId,
+      replyToMessageId: message.value.id,
       to: message.value.from,
-      subject: `Re: ${message.value.subject}`,
+      subject,
       quote: message.value.text ?? "",
     }),
   );
@@ -361,6 +365,13 @@ function reply() {
 
 function forward() {
   if (!message.value) return;
+  const allAttachments = message.value.attachments ?? [];
+  const skippedInfected = allAttachments
+    .filter((file) => file.scan?.status === "infected")
+    .map((file) => file.name);
+  const safeAttachments = allAttachments.filter(
+    (file) => file.scan?.status !== "infected",
+  );
   sessionStorage.setItem(
     "nx-inbox-forward",
     JSON.stringify({
@@ -368,20 +379,26 @@ function forward() {
       messageId: message.value.id,
       subject: `Fwd: ${message.value.subject}`,
       quote: message.value.text ?? "",
-      attachments: (message.value.attachments ?? []).map((file) => ({
+      skippedInfected,
+      attachments: safeAttachments.map((file) => ({
         index: file.index,
         name: file.name,
         contentType: file.contentType,
         size: file.size,
         downloadable: file.downloadable,
+        scan: file.scan,
       })),
     }),
   );
   router.push({ path: "/mail/compose" });
 }
 
-async function download(file: { index?: number; name: string }) {
+async function download(file: Attachment) {
   if (!message.value || file.index === undefined) return;
+  if (file.scan?.status === "infected") {
+    error.value = "已拦截：检测到恶意软件，禁止下载";
+    return;
+  }
   error.value = "";
   try {
     const params = new URLSearchParams({ mailboxId: message.value.mailboxId });
@@ -395,7 +412,12 @@ async function download(file: { index?: number; name: string }) {
     link.click();
     URL.revokeObjectURL(url);
   } catch (exception) {
-    error.value = (exception as Error).message;
+    const ex = exception as Error & { status?: number; payload?: { error?: string; message?: string } };
+    if (ex.status === 403 && ex.payload?.error === "infected_attachment") {
+      error.value = ex.payload?.message || "已拦截：检测到恶意软件，禁止下载";
+      return;
+    }
+    error.value = ex.message;
   }
 }
 </script>
@@ -654,6 +676,12 @@ async function download(file: { index?: number; name: string }) {
                     {{ scanBadge(file.scan.status).label }}<template v-if="file.scan.signature">（{{ file.scan.signature }}）</template>
                   </span>
                   <span
+                    v-if="file.scan?.status === 'infected'"
+                    class="attachment-danger-pill"
+                  >
+                    已拦截：检测到恶意软件，禁止下载
+                  </span>
+                  <span
                     v-if="file.downloadable === false || (file.size ?? 0) > 10 * 1024 * 1024"
                     class="attachment-limit-pill"
                   >
@@ -665,9 +693,11 @@ async function download(file: { index?: number; name: string }) {
                 v-if="file.downloadable !== false && (file.size ?? 0) <= 10 * 1024 * 1024"
                 class="secondary copy-mini"
                 type="button"
+                :disabled="file.scan?.status === 'infected'"
+                :title="file.scan?.status === 'infected' ? '已拦截：检测到恶意软件，禁止下载' : undefined"
                 @click="download(file)"
               >
-                <AppIcon name="download" :size="14" />下载
+                <AppIcon name="download" :size="14" />{{ file.scan?.status === 'infected' ? "已拦截" : "下载" }}
               </button>
             </div>
           </div>

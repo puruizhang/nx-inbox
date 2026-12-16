@@ -10,7 +10,7 @@ Unify **IMAP/SMTP**, **Microsoft 365 / Outlook.com**, and **Gmail API** behind o
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](https://nodejs.org/)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563eb.svg)](./deploy/mcp-api.md)
 [![Vue 3](https://img.shields.io/badge/Frontend-Vue%203%20%2B%20TypeScript-42b883.svg)](./web)
-[![Version](https://img.shields.io/badge/Version-0.9.0-475569.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.9.1-475569.svg)](./CHANGELOG.md)
 
 [简体中文](./README.md) · **English**
 
@@ -41,7 +41,7 @@ Giving AI agents raw access to production email accounts creates three immediate
 | Capability | Details |
 | --- | --- |
 | **Multi-Protocol Mailbox Hub** | Connect **IMAP/SMTP**, **Microsoft Graph** (Microsoft 365 & consumer Outlook.com), and **Gmail API** in one self-hosted instance. |
-| **Native MCP Server** | Standard Streamable HTTP `/mcp` endpoint with 12 scope-gated tools and built-in one-click prompt, generic `mcpServers` JSON snippets, and connection parameters for any MCP client or agent. |
+| **Native MCP Server** | Standard Streamable HTTP `/mcp` endpoint with 18 scope-gated tools (12 mail/draft/claim/send tools + 6 personal-access-token mailbox connection tools) and built-in one-click prompt, generic `mcpServers` JSON snippets, and connection parameters for any MCP client or agent. |
 | **Human-in-the-Loop Send Gate** | Ships with `NX_INBOX_SEND_DRY_RUN=true` by default. Enforces outbound guards (placeholder detection, duplicate suppression, missing-attachment check, allowlists, hourly limits, and single-submit idempotency). |
 | **Real-Time Inbound Webhooks** | **IMAP IDLE push + 60s fallback reconciliation** for IMAP and 30s lightweight polling for Graph/Gmail, backed by SQLite watermarks & deduplication, public-HTTPS SSRF guard, redirect blocking, and HMAC-SHA256 signing. |
 | **Team Roles & Cross-User Approvals** | Supports `member`, `approver`, and `admin` roles, per-mailbox grant matrix (`read`/`draft`/`organize`/`confirm`), approval queues with rejection reason codes, and mailbox-scoped named tokens. |
@@ -60,7 +60,7 @@ Pre-populated prompt hero card with your instance MCP URL and personal token, pl
 
 ### Visual Webhook Management (`/settings/webhooks`)
 
-Manage HTTPS targets, event subscriptions, mailbox scoping, opt-in subject/text payloads, test pings, secret rotation, and the latest 50 metadata-only delivery logs.
+Manage HTTPS targets, event subscriptions, mailbox scoping, opt-in subject/text payloads, test pings, secret rotation, and the latest 30 metadata-only delivery logs.
 
 <img src="./docs/screenshots/webhooks.png" alt="Webhook Management UI" width="100%" />
 
@@ -82,7 +82,7 @@ flowchart LR
   end
 
   subgraph Core["Nx Inbox Server (Node.js 20 + TypeScript + Vue 3)"]
-    MCP["Streamable HTTP /mcp\n(12 Scope-Gated Tools)"]
+    MCP["Streamable HTTP /mcp\n(18 Scope-Gated Tools)"]
     API["REST API & Web Workbench\n(Draft Gate / Approvals / Policy / Webhooks)"]
     Guard["Send Gate & Outbound Guard\n(Placeholders / Allowlist / Quota / Idempotency)"]
     Watcher["Hybrid Mail Watcher\n(IMAP IDLE + Fallback / OAuth Poll)"]
@@ -217,6 +217,12 @@ After signing in, open **Help → Use in AI** (`/help/ai`) to copy a pre-filled 
 | `organize` | `organize` | `mark_read`, `star`, `unstar`, `archive`, `junk`, or `move` (no permanent delete) |
 | `claim_messages` / `complete_claim` | `read` | Lease-based message claiming to prevent duplicate multi-agent processing |
 | `send` | `send` | Visible only to the dedicated send-scope service token; requires `confirmed: true` |
+| `list_mailbox_connections` | Personal Token | List your IMAP and OAuth mailbox connections, SMTP status, and OAuth availability (no secrets returned) |
+| `connect_imap_mailbox` | Personal Token | Connect and verify an IMAP mailbox (password or app-specific code) with optional SMTP settings |
+| `update_imap_mailbox` | Personal Token | Update host, port, credentials, or SMTP settings on an owned IMAP connection and re-probe |
+| `start_oauth_connect` | Personal Token | Generate an OAuth authorization URL for `google`, `microsoft`, or `outlook` |
+| `set_mailbox_enabled` | Personal Token | Enable or disable an owned IMAP or OAuth mailbox connection |
+| `delete_mailbox_connection` | Personal Token | Delete an owned IMAP or OAuth mailbox connection (requires `confirmed: true`) |
 
 > Full MCP/REST reference, scope matrix, and error codes: [`deploy/mcp-api.md`](./deploy/mcp-api.md).
 
@@ -224,7 +230,7 @@ After signing in, open **Help → Use in AI** (`/help/ai`) to copy a pre-filled 
 
 ## 🔔 Real-Time Inbound Webhooks
 
-Configure webhooks visually at **Manage → Webhooks** (`/settings/webhooks`, session-only — Bearer tokens are rejected):
+Configure webhooks visually at **Settings → Webhooks** (`/settings/webhooks`, session-only — Bearer tokens are rejected):
 
 - **Events**: `mail.received`, `draft.rejected`, `send.dry_run`, `send.submitted`, `send.failed`.
 - **Payload privacy**: `mail.received` sends metadata only by default (`event`, `at`, `webhookId`, `mailboxId`, `connectionId`, `messageId`, `from`, `receivedAt`, `hasAttachments`). Per-webhook toggles allow opting in to `includeSubject` and `includeText` (plain text capped at 8,192 chars, never written to delivery logs).
@@ -263,13 +269,17 @@ export function verifySignature(rawBody, timestamp, signatureHeader, secret) {
 | `NX_INBOX_CREDENTIALS_KEY` | — | 32-byte hex/base64 key for AES-256-GCM encryption |
 | `NX_INBOX_AUTH_PATH` | `/var/lib/nx-inbox/accounts.sqlite` | SQLite path for users, mailboxes, drafts, webhooks, and watermarks |
 | `NX_INBOX_AUDIT_PATH` | `/var/lib/nx-inbox/audit.sqlite` | SQLite path for metadata-only audit events |
+| `NX_INBOX_CACHE_PATH` | `$(dirname NX_INBOX_AUTH_PATH)/mail-cache.sqlite` | Optional SQLite mail cache path; set to `off` or `disabled` to disable caching |
 | `NX_INBOX_PUBLIC_BASE` | `/nx-inbox` | Public URL prefix (set to `/` for root-domain hosting) |
+| `NX_INBOX_TRUST_PROXY` | `false` | Set to `true` behind a trusted reverse proxy to read client IP from `X-Forwarded-For` / `X-Real-IP` for rate limiting |
 | `NX_INBOX_COOKIE_SECURE` | `false` | Set to `true` behind HTTPS reverse proxies |
 | `NX_INBOX_OPEN_REGISTRATION` | `false` | Allow self-signup (keep `false` after creating the initial admin) |
 | `GOOGLE_CLIENT_ID` / `SECRET` / `REDIRECT_URI` | — | Optional Google OAuth app credentials for Gmail API |
 | `MS_CLIENT_ID` / `SECRET` / `REDIRECT_URI` / `MS_TENANT` | — | Optional Microsoft Entra app credentials for M365 / Outlook.com |
 | `CLAMAV_HOST` / `CLAMAV_PORT` | — | Optional ClamAV daemon for inbound attachment scanning |
 | `NX_INBOX_LLM_REVIEW` | `false` | Optional OpenAI-compatible off-topic review before outbound send |
+| `NX_INBOX_LLM_REVIEW_FAIL_OPEN` | `false` | Optional: allow send when LLM review is enabled but unreachable (defaults to `false`, failing with 503) |
+| `NX_INBOX_PUSH_RELAY_URL` | — | Optional HTTPS relay URL for zero-body `apns_relay` / `fcm_relay` mobile push |
 
 ---
 

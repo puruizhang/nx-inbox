@@ -143,18 +143,66 @@ export function sha256(message: Uint8Array): Uint8Array {
   return out;
 }
 
-export function generateCodeVerifier(byteLength = 32): string {
-  const bytes = new Uint8Array(Math.max(32, Math.min(96, byteLength)));
-  const cryptoObj = globalThis.crypto as { getRandomValues?: (arr: Uint8Array) => Uint8Array } | undefined;
-  if (cryptoObj?.getRandomValues) {
+declare const require: ((id: string) => unknown) | undefined;
+
+export interface SecureRandomDeps {
+  cryptoObj?: {
+    getRandomValues?: <T extends ArrayBufferView>(array: T) => T;
+    randomUUID?: () => string;
+  } | null;
+  expoCrypto?: {
+    getRandomValues?: <T extends Uint8Array>(typedArray: T) => T;
+    getRandomBytes?: (byteCount: number) => Uint8Array;
+  } | null;
+}
+
+function loadExpoCrypto(): SecureRandomDeps["expoCrypto"] {
+  if (typeof require !== "function") return null;
+  try {
+    return require("expo-crypto") as SecureRandomDeps["expoCrypto"];
+  } catch {
+    return null;
+  }
+}
+
+export function getSecureRandomBytes(byteLength: number, deps?: SecureRandomDeps): Uint8Array {
+  if (!Number.isInteger(byteLength) || byteLength <= 0 || byteLength > 1024) {
+    throw new RangeError(`Invalid CSPRNG byte length: ${byteLength}`);
+  }
+
+  const cryptoObj =
+    deps && "cryptoObj" in deps
+      ? deps.cryptoObj
+      : (globalThis.crypto as SecureRandomDeps["cryptoObj"] | undefined);
+  if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+    const bytes = new Uint8Array(byteLength);
     cryptoObj.getRandomValues(bytes);
-  } else {
-    let seed = Date.now() ^ Math.floor(Math.random() * 0x100000000);
-    for (let i = 0; i < bytes.length; i++) {
-      seed = (Math.imul(seed ^ (i * 0x9e3779b9), 0x85ebca6b) + Math.floor(Math.random() * 256)) >>> 0;
-      bytes[i] = seed & 0xff;
+    return bytes;
+  }
+
+  const expoCrypto = deps && "expoCrypto" in deps ? deps.expoCrypto : loadExpoCrypto();
+  if (expoCrypto && typeof expoCrypto.getRandomValues === "function") {
+    try {
+      const bytes = new Uint8Array(byteLength);
+      expoCrypto.getRandomValues(bytes);
+      return bytes;
+    } catch {
+      // Fall through to getRandomBytes when native getRandomValues is unavailable.
     }
   }
+  if (expoCrypto && typeof expoCrypto.getRandomBytes === "function") {
+    const bytes = expoCrypto.getRandomBytes(byteLength);
+    if (bytes instanceof Uint8Array && bytes.length === byteLength) {
+      return bytes;
+    }
+  }
+
+  throw new Error("CSPRNG unavailable: no cryptographically secure random generator found");
+}
+
+export function generateCodeVerifier(byteLength = 32, deps?: SecureRandomDeps): string {
+  const safeLength = Math.max(32, Math.min(96, Math.trunc(byteLength)));
+  const bytes = getSecureRandomBytes(safeLength, deps);
   return base64UrlEncode(bytes);
 }
 

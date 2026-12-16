@@ -4,6 +4,7 @@ import { createTransport } from "nodemailer";
 import { createHash, randomUUID } from "node:crypto";
 import { calendarInviteFromIcs, isCalendarPart, type CalendarInvite } from "./calendar.js";
 import { htmlToText, unsanitizedHtml, type UnsanitizedHtml } from "./html-mail.js";
+import { assertSafeMailHostLiteral, createSafeDnsLookup, resolveSafeMailHost } from "./security.js";
 import { clamavScannerFromEnv, verdictFor, type AttachmentScan } from "./virus-scan.js";
 
 export type ProviderKind = "gmail" | "outlook" | "imap";
@@ -68,6 +69,10 @@ export interface Message extends MessageSummary {
   rawHtml?: UnsanitizedHtml;
   attachments?: AttachmentInfo[];
   calendar?: CalendarInvite;
+  internetMessageId?: string;
+  inReplyTo?: string;
+  references?: string[];
+  threadId?: string;
 }
 
 export type DraftAttachmentInput = {
@@ -85,6 +90,10 @@ export interface DraftInput {
   text: string;
   icalendar?: string;
   replyToMessageId?: string;
+  replyToMailboxId?: string;
+  replyInReplyTo?: string;
+  replyReferences?: string[];
+  replyThreadId?: string;
   attachments?: DraftAttachmentInput[];
 }
 
@@ -102,6 +111,10 @@ export interface OutgoingMail {
   subject: string;
   text: string;
   icalendar?: string;
+  inReplyTo?: string;
+  references?: string[];
+  threadId?: string;
+  replyToMessageId?: string;
   attachments?: OutgoingAttachment[];
 }
 
@@ -129,8 +142,92 @@ export type SmtpConnection = {
 
 export type SmtpSendResult = { providerMessageId: string };
 
+const MAX_REFERENCE_IDS = 20;
+
+export function normalizeMessageId(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const unfolded = raw.replace(/\r?\n[ \t]+/g, " ").trim();
+  if (!unfolded || /[\x00-\x1f\x7f]/.test(unfolded)) return undefined;
+  const bracketed = unfolded.match(/<([^<>\s\x00-\x1f\x7f]+)>/);
+  if (bracketed?.[1] && bracketed[1].includes("@")) {
+    return `<${bracketed[1]}>`;
+  }
+  if (!/[<>\s]/.test(unfolded) && unfolded.includes("@")) {
+    return `<${unfolded}>`;
+  }
+  return undefined;
+}
+
+export function parseMessageIdList(raw: string | string[] | undefined): string[] {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : [raw];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: string | undefined) => {
+    const normalized = normalizeMessageId(candidate);
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    ids.push(normalized);
+  };
+  for (const entry of items) {
+    if (typeof entry !== "string") continue;
+    const unfolded = entry.replace(/\r?\n[ \t]+/g, " ").trim();
+    if (!unfolded || /[\x00-\x1f\x7f]/.test(unfolded)) continue;
+    const matches = unfolded.match(/<[^<>\s\x00-\x1f\x7f]+>/g);
+    if (matches?.length) {
+      for (const match of matches) add(match);
+    } else {
+      for (const token of unfolded.split(/\s+/)) add(token);
+    }
+  }
+  return ids;
+}
+
+export function parseHeaderBlock(raw: Buffer | string | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!raw) return map;
+  const text = (Buffer.isBuffer(raw) ? raw.toString("utf8") : raw).replace(/\r?\n[ \t]+/g, " ");
+  for (const line of text.split(/\r?\n/)) {
+    const sep = line.indexOf(":");
+    if (sep <= 0) continue;
+    const key = line.slice(0, sep).trim().toLowerCase();
+    const value = line.slice(sep + 1).trim();
+    if (!key || !value) continue;
+    const prev = map.get(key);
+    map.set(key, prev ? `${prev} ${value}` : value);
+  }
+  return map;
+}
+
+export function buildReplyHeaders(parent: {
+  internetMessageId?: string;
+  inReplyTo?: string;
+  references?: string[];
+}): { inReplyTo?: string; references?: string[] } {
+  const inReplyTo = normalizeMessageId(parent.internetMessageId);
+  if (!inReplyTo) return {};
+  const prior = parent.references?.length
+    ? parseMessageIdList(parent.references)
+    : parseMessageIdList(parent.inReplyTo);
+  const merged = [...prior.filter((id) => id !== inReplyTo), inReplyTo];
+  const references =
+    merged.length > MAX_REFERENCE_IDS
+      ? [merged[0], ...merged.slice(-(MAX_REFERENCE_IDS - 1))]
+      : merged;
+  return { inReplyTo, references };
+}
+
 export function assertSafeMailHeaders(mail: OutgoingMail): void {
-  if ([mail.from, ...mail.to, ...mail.cc, ...mail.bcc, mail.subject].some((value) => /[\r\n\0]/.test(value))) {
+  const values = [
+    mail.from,
+    ...mail.to,
+    ...mail.cc,
+    ...mail.bcc,
+    mail.subject,
+    ...(mail.inReplyTo ? [mail.inReplyTo] : []),
+    ...(mail.references ?? []),
+  ];
+  if (values.some((value) => /[\r\n\0]/.test(value))) {
     throw new Error("mail headers must not contain control characters");
   }
 }
@@ -239,6 +336,7 @@ abstract class StubProvider implements Provider {
       labels: ["INBOX", "STUB"],
       text: "这是 Nx Inbox 的占位示例邮件。\n\n当前连接为 stub，不会读取真实邮箱内容。",
       conversationId: "stub",
+      internetMessageId: `<${messageId}@example.invalid>`,
       attachments: [
         { name: "测试附件.txt", contentType: "text/plain", size: 128 },
       ],
@@ -376,9 +474,10 @@ function safeContentType(value: string): string {
   return /^[\w.+-]+\/[\w.+-]+$/.test(cleaned) ? cleaned : "application/octet-stream";
 }
 
-export function buildSentCopyRaw(mail: OutgoingMail): string {
+export function buildSentCopyRaw(mail: OutgoingMail, providerMessageId?: string): string {
   assertSafeMailHeaders(mail);
   const attachments = mail.attachments ?? [];
+  const messageId = normalizeMessageId(providerMessageId) ?? `<${randomUUID()}@nx-inbox>`;
   const common = [
     `From: ${mail.from}`,
     `To: ${mail.to.join(", ")}`,
@@ -386,20 +485,59 @@ export function buildSentCopyRaw(mail: OutgoingMail): string {
     mail.bcc.length ? `Bcc: ${mail.bcc.join(", ")}` : null,
     `Subject: ${encodeHeaderValue(mail.subject)}`,
     `Date: ${new Date().toUTCString()}`,
-    `Message-ID: <${randomUUID()}@nx-inbox>`,
+    `Message-ID: ${messageId}`,
+    mail.inReplyTo ? `In-Reply-To: ${mail.inReplyTo}` : null,
+    mail.references?.length ? `References: ${mail.references.join(" ")}` : null,
     "MIME-Version: 1.0",
   ].filter((line): line is string => line !== null);
-  if (attachments.length === 0) {
+  if (!mail.icalendar && attachments.length === 0) {
     return `${[...common, "Content-Type: text/plain; charset=utf-8", "Content-Transfer-Encoding: base64"].join("\r\n")}\r\n\r\n${base64Body(mail.text)}\r\n`;
   }
+  if (attachments.length === 0) {
+    const boundary = `nx-${randomUUID()}`;
+    const parts = [
+      `--${boundary}`,
+      "Content-Type: text/plain; charset=utf-8",
+      "Content-Transfer-Encoding: base64",
+      "",
+      base64Body(mail.text),
+      `--${boundary}`,
+      "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+      "Content-Transfer-Encoding: base64",
+      "",
+      base64Body(mail.icalendar ?? ""),
+      `--${boundary}--`,
+      "",
+    ];
+    return `${[...common, `Content-Type: multipart/alternative; boundary="${boundary}"`].join("\r\n")}\r\n\r\n${parts.join("\r\n")}\r\n`;
+  }
   const boundary = `nx-${randomUUID()}`;
-  const parts = [
-    `--${boundary}`,
-    "Content-Type: text/plain; charset=utf-8",
-    "Content-Transfer-Encoding: base64",
-    "",
-    base64Body(mail.text),
-  ];
+  const altBoundary = `nx-${randomUUID()}`;
+  const parts = mail.icalendar
+    ? [
+        `--${boundary}`,
+        `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+        "",
+        `--${altBoundary}`,
+        "Content-Type: text/plain; charset=utf-8",
+        "Content-Transfer-Encoding: base64",
+        "",
+        base64Body(mail.text),
+        `--${altBoundary}`,
+        "Content-Type: text/calendar; charset=utf-8; method=REPLY",
+        "Content-Transfer-Encoding: base64",
+        "",
+        base64Body(mail.icalendar),
+        `--${altBoundary}--`,
+        "",
+      ]
+    : [
+        `--${boundary}`,
+        "Content-Type: text/plain; charset=utf-8",
+        "Content-Transfer-Encoding: base64",
+        "",
+        base64Body(mail.text),
+      ];
   for (const attachment of attachments) {
     parts.push(
       `--${boundary}`,
@@ -417,16 +555,31 @@ export function buildSentCopyRaw(mail: OutgoingMail): string {
 export const nodemailerTransportFactory: SmtpTransportFactory = (
   connection,
 ) => {
-  const transporter = createTransport({
-    host: connection.host,
-    port: connection.port,
-    secure: connection.port === 465,
-    auth:
-      connection.user && connection.pass
-        ? { user: connection.user, pass: connection.pass }
-        : undefined,
-  });
   return async (mail) => {
+    try {
+      assertSafeMailHeaders(mail);
+    } catch (error) {
+      throw Object.assign(
+        error instanceof Error ? error : new Error("invalid mail headers"),
+        { definiteNotSent: true },
+      );
+    }
+    const resolved = await resolveSafeMailHost(connection.host);
+    const transporter = createTransport({
+      host: resolved.address,
+      port: connection.port,
+      secure: connection.port === 465,
+      ...(resolved.servername
+        ? {
+            servername: resolved.servername,
+            tls: { servername: resolved.servername },
+          }
+        : {}),
+      auth:
+        connection.user && connection.pass
+          ? { user: connection.user, pass: connection.pass }
+          : undefined,
+    });
     const info = await transporter.sendMail({
       from: mail.from,
       to: mail.to,
@@ -434,6 +587,8 @@ export const nodemailerTransportFactory: SmtpTransportFactory = (
       bcc: mail.bcc,
       subject: mail.subject,
       text: mail.text,
+      ...(mail.inReplyTo ? { inReplyTo: mail.inReplyTo } : {}),
+      ...(mail.references?.length ? { references: mail.references } : {}),
       ...(mail.icalendar
         ? { icalEvent: { method: "REPLY", filename: "reply.ics", content: mail.icalendar } }
         : {}),
@@ -526,6 +681,19 @@ export function inspectImapBodyStructure(root: MessageStructureObject | undefine
   return plan;
 }
 
+function selectableImapAttachments<
+  T extends { contentDisposition?: string; filename?: string; contentType?: string },
+>(attachments: readonly T[]): T[] {
+  return attachments.filter((attachment) => {
+    const disposition = (attachment.contentDisposition || "").toLowerCase();
+    const type = (attachment.contentType || "").toLowerCase().split(";")[0].trim();
+    if (disposition === "attachment") return true;
+    if (type === "text/plain" || type === "text/html") return false;
+    if (attachment.filename) return true;
+    return disposition !== "inline";
+  });
+}
+
 async function decodeMimePart(
   parts: Map<string, Buffer>,
   partId: string | undefined,
@@ -588,7 +756,12 @@ export class ImapSmtpProvider extends StubProvider {
   private async withClient<T>(fn: (client: ImapFlow) => Promise<T>): Promise<T> {
     const config = this.config;
     if (!config) throw new Error("IMAP is not configured");
-    const client = this.createClient(config);
+    let client: ImapFlow;
+    try {
+      client = this.createClient(config);
+    } catch {
+      throw new Error("IMAP connection or authentication failed");
+    }
     try {
       await client.connect();
       return await fn(client);
@@ -601,10 +774,12 @@ export class ImapSmtpProvider extends StubProvider {
   }
 
   private createClient(config: NonNullable<ImapSmtpProvider["config"]>): ImapFlow {
+    assertSafeMailHostLiteral(config.host);
     return new ImapFlow({
       host: config.host,
       port: config.port,
       secure: true,
+      tls: { lookup: createSafeDnsLookup({ respectMailHostEnv: true }) },
       auth: { user: config.user, pass: config.pass },
       clientInfo: { name: "Nx Inbox", version: "0.9.0" },
       logger: false,
@@ -719,7 +894,14 @@ export class ImapSmtpProvider extends StubProvider {
         if (!clamavScannerFromEnv()) {
           const meta = await client.fetchOne(
             String(uid),
-            { envelope: true, flags: true, internalDate: true, size: true, bodyStructure: true },
+            {
+              envelope: true,
+              flags: true,
+              internalDate: true,
+              size: true,
+              bodyStructure: true,
+              headers: ["message-id", "in-reply-to", "references"],
+            },
             { uid: true },
           );
           if (!meta) return null;
@@ -761,6 +943,10 @@ export class ImapSmtpProvider extends StubProvider {
                 calendar = calendarInviteFromIcs(text) ?? undefined;
               }
               const subject = meta.envelope?.subject ?? "(无主题)";
+              const headerMap = parseHeaderBlock(meta.headers);
+              const internetMessageId = normalizeMessageId(headerMap.get("message-id") ?? meta.envelope?.messageId);
+              const inReplyTo = normalizeMessageId(headerMap.get("in-reply-to") ?? meta.envelope?.inReplyTo);
+              const references = parseMessageIdList(headerMap.get("references"));
               return {
                 id: `${this.idPrefix}-msg-${uid}`,
                 mailboxId: this.idFor(path),
@@ -776,6 +962,9 @@ export class ImapSmtpProvider extends StubProvider {
                 rawHtml: html ? unsanitizedHtml(html) : undefined,
                 attachments: plan.attachments,
                 ...(calendar ? { calendar } : {}),
+                ...(internetMessageId ? { internetMessageId } : {}),
+                ...(inReplyTo ? { inReplyTo } : {}),
+                ...(references.length ? { references } : {}),
               };
             }
           }
@@ -786,14 +975,19 @@ export class ImapSmtpProvider extends StubProvider {
         const parsed = await simpleParser(item.source);
         const html = typeof parsed.html === "string" ? parsed.html : undefined;
         const text = parsed.text?.trim() ? parsed.text : html ? htmlToText(html) : "";
+        const selectedAttachments = selectableImapAttachments(parsed.attachments);
         const attachments = [];
         let calendar: CalendarInvite | undefined;
-        for (const [index, attachment] of parsed.attachments.entries()) {
+        for (const attachment of parsed.attachments) {
           const name = attachment.filename || "attachment";
           const contentType = attachment.contentType || "application/octet-stream";
           if (!calendar && isCalendarPart(contentType, name)) {
             calendar = calendarInviteFromIcs(attachment.content.toString("utf8")) ?? undefined;
           }
+        }
+        for (const [index, attachment] of selectedAttachments.entries()) {
+          const name = attachment.filename || "attachment";
+          const contentType = attachment.contentType || "application/octet-stream";
           const scan = await verdictFor(attachment.content);
           attachments.push({
             name,
@@ -807,6 +1001,9 @@ export class ImapSmtpProvider extends StubProvider {
         if (!calendar && text.includes("BEGIN:VCALENDAR")) {
           calendar = calendarInviteFromIcs(text) ?? undefined;
         }
+        const internetMessageId = normalizeMessageId(parsed.messageId ?? item.envelope?.messageId);
+        const inReplyTo = normalizeMessageId(parsed.inReplyTo ?? item.envelope?.inReplyTo);
+        const references = parseMessageIdList(parsed.references);
         return {
           id: `${this.idPrefix}-msg-${uid}`,
           mailboxId: this.idFor(path),
@@ -822,6 +1019,9 @@ export class ImapSmtpProvider extends StubProvider {
           rawHtml: html ? unsanitizedHtml(html) : undefined,
           attachments,
           ...(calendar ? { calendar } : {}),
+          ...(internetMessageId ? { internetMessageId } : {}),
+          ...(inReplyTo ? { inReplyTo } : {}),
+          ...(references.length ? { references } : {}),
         };
       } finally {
         lock.release();
@@ -894,7 +1094,7 @@ export class ImapSmtpProvider extends StubProvider {
         (await this.sentCopyAlreadyStored(client, sent.path, providerMessageId))
       )
         return;
-      await client.append(sent.path, buildSentCopyRaw(mail), ["\\Seen"]);
+      await client.append(sent.path, buildSentCopyRaw(mail, providerMessageId), ["\\Seen"]);
     });
   }
 
@@ -931,7 +1131,7 @@ export class ImapSmtpProvider extends StubProvider {
         const item = await client.fetchOne(String(uid), { source: true }, { uid: true });
         if (!item || !item.source) return null;
         const parsed = await simpleParser(item.source);
-        const attachment = parsed.attachments[index];
+        const attachment = selectableImapAttachments(parsed.attachments)[index];
         if (!attachment) return null;
         const content = attachment.content;
         const size = attachment.size || content.length;
@@ -960,16 +1160,22 @@ export class ImapSmtpProvider extends StubProvider {
       );
       if (!target) return [];
       const key = normalizeSubject(target.envelope?.subject ?? "");
+      const threadIds = new Set<string>();
+      const targetMsgId = normalizeMessageId(target.envelope?.messageId);
+      const targetInReplyTo = normalizeMessageId(target.envelope?.inReplyTo);
+      if (targetMsgId) threadIds.add(targetMsgId);
+      if (targetInReplyTo) threadIds.add(targetInReplyTo);
       const boxes = await client.list();
       const sent = boxes.find((box) => folderRoleFor(box.path, box.specialUse) === "sent");
       const paths = [path];
       if (sent && sent.path !== path) paths.push(sent.path);
-      const summaries: MessageSummary[] = [];
+      const candidates: Array<{ summary: MessageSummary; msgId?: string; inReplyTo?: string }> = [];
       for (const folder of paths) {
         const lock = await client.getMailboxLock(folder);
         try {
           const uids = await client.search({}, { uid: true });
           const selected = (Array.isArray(uids) ? uids : []).slice(-200).reverse();
+          if (selected.length === 0) continue;
           for await (const item of client.fetch(
             selected,
             { envelope: true, flags: true, internalDate: true },
@@ -977,23 +1183,54 @@ export class ImapSmtpProvider extends StubProvider {
           )) {
             if (!item || typeof item.uid !== "number") continue;
             const subject = item.envelope?.subject ?? "(无主题)";
-            if (normalizeSubject(subject) !== key) continue;
-            summaries.push({
-              id: `${this.idPrefix}-msg-${item.uid}`,
-              mailboxId: this.idFor(folder),
-              subject,
-              from: item.envelope?.from?.map((address) => address.address ?? "").filter(Boolean).join(", ") ?? "",
-              receivedAt: new Date(item.internalDate ?? Date.now()).toISOString(),
-              labels: [folder],
-              unread: !item.flags?.has("\\Seen"),
-              starred: item.flags?.has("\\Flagged") ?? false,
-              conversationId: key,
+            candidates.push({
+              summary: {
+                id: `${this.idPrefix}-msg-${item.uid}`,
+                mailboxId: this.idFor(folder),
+                subject,
+                from: item.envelope?.from?.map((address) => address.address ?? "").filter(Boolean).join(", ") ?? "",
+                receivedAt: new Date(item.internalDate ?? Date.now()).toISOString(),
+                labels: [folder],
+                unread: !item.flags?.has("\\Seen"),
+                starred: item.flags?.has("\\Flagged") ?? false,
+                conversationId: key,
+              },
+              msgId: normalizeMessageId(item.envelope?.messageId),
+              inReplyTo: normalizeMessageId(item.envelope?.inReplyTo),
             });
           }
         } finally {
           lock.release();
         }
       }
+      let expanded = true;
+      while (expanded && threadIds.size > 0) {
+        expanded = false;
+        for (const item of candidates) {
+          const linked =
+            (item.msgId && threadIds.has(item.msgId)) ||
+            (item.inReplyTo && threadIds.has(item.inReplyTo));
+          if (!linked) continue;
+          if (item.msgId && !threadIds.has(item.msgId)) {
+            threadIds.add(item.msgId);
+            expanded = true;
+          }
+          if (item.inReplyTo && !threadIds.has(item.inReplyTo)) {
+            threadIds.add(item.inReplyTo);
+            expanded = true;
+          }
+        }
+      }
+      const hasSubjectKey = key !== "(无主题)";
+      const targetMailboxId = this.idFor(path);
+      const summaries = candidates
+        .filter((item) =>
+          (item.summary.id === messageId && item.summary.mailboxId === targetMailboxId) ||
+          (hasSubjectKey && normalizeSubject(item.summary.subject) === key) ||
+          (item.msgId && threadIds.has(item.msgId)) ||
+          (item.inReplyTo && threadIds.has(item.inReplyTo)),
+        )
+        .map((item) => item.summary);
       const seen = new Set<string>();
       return summaries
         .filter((item) => (seen.has(item.id) ? false : (seen.add(item.id), true)))
@@ -1039,8 +1276,11 @@ export class ImapSmtpProvider extends StubProvider {
         return;
       }
       const candidates = action === "archive" ? [...ARCHIVE_FOLDER_CANDIDATES] : [...JUNK_FOLDER_CANDIDATES];
-      const paths = (await client.list()).map((box) => box.path);
-      const target = candidates.find((name) => paths.includes(name));
+      const boxes = await client.list();
+      const paths = boxes.map((box) => box.path);
+      const target =
+        boxes.find((box) => folderRoleFor(box.path, box.specialUse) === action)?.path ??
+        candidates.find((name) => paths.includes(name));
       if (!target) {
         throw new MailboxActionError(
           "folder_missing",

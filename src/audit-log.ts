@@ -31,7 +31,8 @@ const AUDIT_TABLE = `
     tool TEXT NOT NULL,
     actor TEXT NOT NULL,
     metadata TEXT NOT NULL
-  )
+  );
+  CREATE INDEX IF NOT EXISTS idx_audit_actor_id ON audit (actor, id DESC);
 `;
 
 function pickString(metadata: Record<string, unknown>, key: string): string | null {
@@ -85,14 +86,18 @@ export class AuditLog {
   }
 
   list(filter: {
-    actor: string;
+    actor?: string;
     action?: string;
     since?: string;
     before?: string;
     limit: number;
   }): AuditListItem[] {
-    const clauses = ["actor = ?"];
-    const params: Array<string | number> = [filter.actor];
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter.actor) {
+      clauses.push("actor = ?");
+      params.push(filter.actor);
+    }
     if (filter.action) {
       clauses.push("action = ?");
       params.push(filter.action);
@@ -106,9 +111,10 @@ export class AuditLog {
       params.push(filter.before);
     }
     params.push(filter.limit);
+    const whereClause = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
       .prepare(
-        `SELECT at, action, tool, actor, metadata FROM audit WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`,
+        `SELECT at, action, tool, actor, metadata FROM audit${whereClause} ORDER BY id DESC LIMIT ?`,
       )
       .all(...params) as AuditRow[];
     return rows.map(presentAuditRow);

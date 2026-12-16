@@ -12,7 +12,7 @@ import {
   type DraftInput,
 } from "./providers.js";
 
-export type DraftStatus = "prepared" | "rejected" | "expired" | "sending" | "sent";
+export type DraftStatus = "prepared" | "rejected" | "expired" | "sending" | "send_unknown" | "sent";
 
 export type DraftSource = "web" | "mcp";
 
@@ -23,6 +23,10 @@ export type PreparedDraft = {
   dryRun: boolean;
   confirmationRequired: true;
   created?: boolean;
+  replyToMessageId?: string;
+  inReplyTo?: string;
+  references?: string[];
+  threadId?: string;
 };
 
 export type DraftSnapshot = {
@@ -41,6 +45,10 @@ export type DraftSnapshot = {
   status: DraftStatus;
   icalendar?: string;
   replyToMessageId?: string;
+  replyToMailboxId?: string;
+  replyInReplyTo?: string;
+  replyReferences?: string[];
+  replyThreadId?: string;
   rejectReason?: string | null;
 };
 
@@ -64,6 +72,7 @@ export type BeginSendOutcome =
   | { kind: "begin" }
   | { kind: "already-sent"; providerMessageId: string }
   | { kind: "in-progress" }
+  | { kind: "send-unknown" }
   | { kind: "not-sendable" }
   | { kind: "duplicate" }
   | { kind: "quota-exceeded" }
@@ -112,10 +121,15 @@ type DraftRow = {
   expires_at: string;
   dry_run: number;
   provider_message_id?: string | null;
+  sending_started_at?: string | null;
   sent_at?: string | null;
   source?: string | null;
   ical_cipher?: string | null;
   reply_to_message_id?: string | null;
+  reply_to_mailbox_id?: string | null;
+  reply_in_reply_to?: string | null;
+  reply_references?: string | null;
+  reply_thread_id?: string | null;
   reject_reason?: string | null;
 };
 
@@ -156,6 +170,7 @@ const DRAFT_QUERY_INDEXES = `
 
 const EXPIRY_GRACE_MS = 30 * 60 * 1000;
 const CIPHER_PURGE_AFTER_MS = 24 * 60 * 60 * 1000;
+export const STALE_SENDING_MS = 5 * 60 * 1000;
 
 function normalizeAddresses(value: string[]): string[] {
   if (value.some((item) => /[\r\n\0]/.test(item))) {
@@ -200,6 +215,7 @@ export function normalizedContentHash(input: {
   text: string;
   icalendar?: string;
   replyToMessageId?: string;
+  replyToMailboxId?: string;
   attachments?: DraftAttachmentInput[];
 }): string {
   const canonical: Record<string, unknown> = {
@@ -213,6 +229,7 @@ export function normalizedContentHash(input: {
   };
   if (input.icalendar) canonical.icalendar = input.icalendar;
   if (input.replyToMessageId) canonical.replyToMessageId = input.replyToMessageId;
+  if (input.replyToMailboxId) canonical.replyToMailboxId = input.replyToMailboxId;
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
@@ -242,6 +259,17 @@ export function normalizeDraftAttachments(
       contentBase64: bytes.toString("base64"),
     };
   });
+}
+
+function decodeReferences(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  } catch {
+    return [];
+  }
 }
 
 function decodeAttachments(key: Buffer, packed: string | null | undefined): DraftAttachmentInput[] {
@@ -314,6 +342,18 @@ export class DraftStore {
     if (!columns.includes("reply_to_message_id")) {
       this.db.exec("ALTER TABLE drafts ADD COLUMN reply_to_message_id TEXT");
     }
+    if (!columns.includes("reply_to_mailbox_id")) {
+      this.db.exec("ALTER TABLE drafts ADD COLUMN reply_to_mailbox_id TEXT");
+    }
+    if (!columns.includes("reply_in_reply_to")) {
+      this.db.exec("ALTER TABLE drafts ADD COLUMN reply_in_reply_to TEXT");
+    }
+    if (!columns.includes("reply_references")) {
+      this.db.exec("ALTER TABLE drafts ADD COLUMN reply_references TEXT");
+    }
+    if (!columns.includes("reply_thread_id")) {
+      this.db.exec("ALTER TABLE drafts ADD COLUMN reply_thread_id TEXT");
+    }
     if (!columns.includes("attachments_cipher")) {
       this.db.exec("ALTER TABLE drafts ADD COLUMN attachments_cipher TEXT");
     }
@@ -323,6 +363,9 @@ export class DraftStore {
     if (!columns.includes("expiry_notified")) {
       this.db.exec("ALTER TABLE drafts ADD COLUMN expiry_notified INTEGER NOT NULL DEFAULT 0");
     }
+    if (!columns.includes("sending_started_at")) {
+      this.db.exec("ALTER TABLE drafts ADD COLUMN sending_started_at TEXT");
+    }
   }
 
   static async open(path: string, key: Buffer): Promise<DraftStore> {
@@ -331,6 +374,7 @@ export class DraftStore {
       const imported = await import("better-sqlite3");
       mkdirSync(dirname(path), { recursive: true });
       const instance = new DraftStore(new imported.default(path), key);
+      instance.recoverStaleSending(new Date());
       hardenDbFilePermissions(path);
       return instance;
     } catch (error) {
@@ -372,6 +416,7 @@ export class DraftStore {
       attachments,
       ...(input.icalendar ? { icalendar: input.icalendar } : {}),
       ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+      ...(input.replyToMailboxId ? { replyToMailboxId: input.replyToMailboxId } : {}),
     });
     const tx = this.db.transaction((): PreparedDraft => {
       if (idempotencyKey) {
@@ -379,6 +424,7 @@ export class DraftStore {
         if (existing) {
           if (existing.content_hash !== contentHash)
             throw new IdempotencyConflictError();
+          const existingRefs = decodeReferences(existing.reply_references);
           return {
             draftId: existing.id,
             status: this.effectiveStatus(existing, now.getTime()),
@@ -386,15 +432,20 @@ export class DraftStore {
             dryRun: !!existing.dry_run,
             confirmationRequired: true,
             created: false,
+            ...(existing.reply_to_message_id ? { replyToMessageId: existing.reply_to_message_id } : {}),
+            ...(existing.reply_in_reply_to ? { inReplyTo: existing.reply_in_reply_to } : {}),
+            ...(existingRefs.length ? { references: existingRefs } : {}),
+            ...(existing.reply_thread_id ? { threadId: existing.reply_thread_id } : {}),
           };
         }
       }
       const id = `draft_${randomUUID()}`;
       const createdAt = now;
       const expiresAt = new Date(now.getTime() + EXPIRY_GRACE_MS);
+      const replyReferences = input.replyReferences?.length ? input.replyReferences : undefined;
       this.db
         .prepare(
-          "INSERT INTO drafts (id, owner, mailbox_id, recipients_to, recipients_cc, recipients_bcc, subject_cipher, text_cipher, attachments_cipher, status, created_at, expires_at, dry_run, idempotency_key, content_hash, source, ical_cipher, reply_to_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?, ?, ?, ?, ?, ?)",
+          "INSERT INTO drafts (id, owner, mailbox_id, recipients_to, recipients_cc, recipients_bcc, subject_cipher, text_cipher, attachments_cipher, status, created_at, expires_at, dry_run, idempotency_key, content_hash, source, ical_cipher, reply_to_message_id, reply_to_mailbox_id, reply_in_reply_to, reply_references, reply_thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .run(
           id,
@@ -414,6 +465,10 @@ export class DraftStore {
           params.source ?? "web",
           input.icalendar ? encrypt(this.key, input.icalendar) : null,
           input.replyToMessageId || null,
+          input.replyToMailboxId || null,
+          input.replyInReplyTo || null,
+          replyReferences ? JSON.stringify(replyReferences) : null,
+          input.replyThreadId || null,
         );
       return {
         draftId: id,
@@ -422,6 +477,10 @@ export class DraftStore {
         dryRun,
         confirmationRequired: true,
         created: true,
+        ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+        ...(input.replyInReplyTo ? { inReplyTo: input.replyInReplyTo } : {}),
+        ...(replyReferences ? { references: replyReferences } : {}),
+        ...(input.replyThreadId ? { threadId: input.replyThreadId } : {}),
       };
     });
     return tx.immediate();
@@ -571,8 +630,22 @@ export class DraftStore {
     ).count;
   }
 
+  recoverStaleSending(now: Date = new Date()): number {
+    const cutoff = new Date(now.getTime() - STALE_SENDING_MS).toISOString();
+    return this.db
+      .prepare(
+        `UPDATE drafts
+         SET status = 'send_unknown',
+             sent_at = COALESCE(sent_at, sending_started_at, created_at)
+         WHERE status = 'sending'
+           AND COALESCE(sending_started_at, created_at) < ?`,
+      )
+      .run(cutoff).changes;
+  }
+
   beginSend(owner: string, draftId: string, now: Date, checks?: SendChecks): BeginSendOutcome {
     return this.db.transaction((): BeginSendOutcome => {
+      this.recoverStaleSending(now);
       const row = this.db
         .prepare("SELECT * FROM drafts WHERE id = ? AND owner = ?")
         .get(draftId, owner) as DraftRow | undefined;
@@ -581,6 +654,7 @@ export class DraftStore {
       if (status === "sent")
         return { kind: "already-sent", providerMessageId: row.provider_message_id ?? "" };
       if (status === "sending") return { kind: "in-progress" };
+      if (status === "send_unknown") return { kind: "send-unknown" };
       if (status !== "prepared") return { kind: "not-sendable" };
       if (checks) {
         if (this.hasRecentExactDuplicate(owner, draftId, checks.duplicateSince)) return { kind: "duplicate" };
@@ -591,9 +665,9 @@ export class DraftStore {
       }
       const changes = this.db
         .prepare(
-          "UPDATE drafts SET status = 'sending' WHERE id = ? AND owner = ? AND status = 'prepared'",
+          "UPDATE drafts SET status = 'sending', sending_started_at = ? WHERE id = ? AND owner = ? AND status = 'prepared'",
         )
-        .run(draftId, owner).changes;
+        .run(now.toISOString(), draftId, owner).changes;
       return changes === 1 ? { kind: "begin" } : { kind: "in-progress" };
     }).immediate();
   }
@@ -606,7 +680,7 @@ export class DraftStore {
   ): void {
     this.db
       .prepare(
-        "UPDATE drafts SET status = 'sent', provider_message_id = ?, sent_at = ?, subject_cipher = NULL, text_cipher = NULL, attachments_cipher = NULL WHERE id = ? AND owner = ?",
+        "UPDATE drafts SET status = 'sent', provider_message_id = ?, sent_at = ?, subject_cipher = NULL, text_cipher = NULL, attachments_cipher = NULL, ical_cipher = NULL WHERE id = ? AND owner = ?",
       )
       .run(providerMessageId, now.toISOString(), draftId, owner);
   }
@@ -614,9 +688,17 @@ export class DraftStore {
   abortSend(owner: string, draftId: string): void {
     this.db
       .prepare(
-        "UPDATE drafts SET status = 'prepared' WHERE id = ? AND owner = ? AND status = 'sending'",
+        "UPDATE drafts SET status = 'prepared', sending_started_at = NULL WHERE id = ? AND owner = ? AND status = 'sending'",
       )
       .run(draftId, owner);
+  }
+
+  markSendUnknown(owner: string, draftId: string, now: Date): void {
+    this.db
+      .prepare(
+        "UPDATE drafts SET status = 'send_unknown', sent_at = ? WHERE id = ? AND owner = ? AND status = 'sending'",
+      )
+      .run(now.toISOString(), draftId, owner);
   }
 
   sentProviderMessageId(owner: string, draftId: string): string | null {
@@ -629,6 +711,7 @@ export class DraftStore {
   }
 
   hasRecentExactDuplicate(owner: string, draftId: string, since: Date): boolean {
+    const sinceIso = since.toISOString();
     const row = this.db
       .prepare(
         `SELECT 1 AS hit FROM drafts AS current
@@ -638,33 +721,46 @@ export class DraftStore {
              WHERE prior.owner = current.owner
                AND prior.id != current.id
                AND prior.content_hash = current.content_hash
-               AND ((prior.status = 'sent' AND prior.sent_at >= ?) OR prior.status = 'sending')
+               AND (
+                 (prior.status IN ('sent', 'send_unknown') AND COALESCE(prior.sent_at, prior.created_at) >= ?)
+                 OR (prior.status = 'sending' AND COALESCE(prior.sending_started_at, prior.created_at) >= ?)
+               )
            )`,
       )
-      .get(draftId, owner, since.toISOString()) as { hit: number } | undefined;
+      .get(draftId, owner, sinceIso, sinceIso) as { hit: number } | undefined;
     return !!row;
   }
 
   submissionsSince(owner: string, since: Date): number {
+    const sinceIso = since.toISOString();
     return (
       this.db
         .prepare(
-          "SELECT COUNT(*) AS count FROM drafts WHERE owner = ? AND ((status = 'sent' AND sent_at >= ?) OR status = 'sending')",
+          `SELECT COUNT(*) AS count FROM drafts
+           WHERE owner = ?
+             AND (
+               (status IN ('sent', 'send_unknown') AND COALESCE(sent_at, created_at) >= ?)
+               OR (status = 'sending' AND COALESCE(sending_started_at, created_at) >= ?)
+             )`,
         )
-        .get(owner, since.toISOString()) as { count: number }
+        .get(owner, sinceIso, sinceIso) as { count: number }
     ).count;
   }
 
   submissionsSinceMailbox(mailboxKey: string, since: Date): number {
+    const sinceIso = since.toISOString();
     const prefix = `${mailboxKey.replace(/[\\%_]/g, (char) => `\\${char}`)}-%`;
     return (
       this.db
         .prepare(
           `SELECT COUNT(*) AS count FROM drafts
-           WHERE ((status = 'sent' AND sent_at >= ?) OR status = 'sending')
+           WHERE (
+               (status IN ('sent', 'send_unknown') AND COALESCE(sent_at, created_at) >= ?)
+               OR (status = 'sending' AND COALESCE(sending_started_at, created_at) >= ?)
+             )
              AND (mailbox_id = ? OR mailbox_id LIKE ? ESCAPE '\\')`,
         )
-        .get(since.toISOString(), mailboxKey, prefix) as { count: number }
+        .get(sinceIso, sinceIso, mailboxKey, prefix) as { count: number }
     ).count;
   }
 
@@ -685,7 +781,7 @@ export class DraftStore {
 
   private shouldPurge(row: DraftRow, nowMs: number): boolean {
     return (
-      (row.status === "prepared" || row.status === "sending") &&
+      (row.status === "prepared" || row.status === "sending" || row.status === "send_unknown") &&
       Date.parse(row.expires_at) + CIPHER_PURGE_AFTER_MS <= nowMs
     );
   }
@@ -734,6 +830,13 @@ export class DraftStore {
       status: this.effectiveStatus(row, nowMs),
       ...(row.ical_cipher ? { icalendar: decrypt(this.key, row.ical_cipher) } : {}),
       ...(row.reply_to_message_id ? { replyToMessageId: row.reply_to_message_id } : {}),
+      ...(row.reply_to_mailbox_id ? { replyToMailboxId: row.reply_to_mailbox_id } : {}),
+      ...(row.reply_in_reply_to ? { replyInReplyTo: row.reply_in_reply_to } : {}),
+      ...(() => {
+        const refs = decodeReferences(row.reply_references);
+        return refs.length ? { replyReferences: refs } : {};
+      })(),
+      ...(row.reply_thread_id ? { replyThreadId: row.reply_thread_id } : {}),
       rejectReason: row.reject_reason ?? null,
     };
   }

@@ -10,7 +10,7 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](https://nodejs.org/)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563eb.svg)](./deploy/mcp-api.md)
 [![Vue 3](https://img.shields.io/badge/Frontend-Vue%203%20%2B%20TypeScript-42b883.svg)](./web)
-[![Version](https://img.shields.io/badge/Version-0.9.0-475569.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.9.1-475569.svg)](./CHANGELOG.md)
 
 **简体中文** · [English](./README.en.md)
 
@@ -41,7 +41,7 @@
 | 能力维度 | 说明 |
 | --- | --- |
 | **统一多协议接入** | 一个实例同时接入 **IMAP/SMTP**、**Microsoft Graph（Microsoft 365 / 个人 Outlook.com）** 与 **Gmail API**，支持多邮箱连接切换。 |
-| **原生 MCP 服务** | 提供标准 Streamable HTTP `/mcp` 端点与 12 个受 Scope 约束的工具，内置适用于任意 MCP 客户端与 Agent 的一键提示词、通用 JSON 配置与连接参数。 |
+| **原生 MCP 服务** | 提供标准 Streamable HTTP `/mcp` 端点与 18 个受 Scope 约束的工具（12 个邮件收发/整理/草稿工具 + 6 个仅限个人访问令牌的邮箱连接管理工具），内置适用于任意 MCP 客户端与 Agent 的一键提示词、通用 JSON 配置与连接参数。 |
 | **人工确认发送闸门** | 默认开启 `NX_INBOX_SEND_DRY_RUN=true` 干跑；真实发送前强制校验空正文、残留占位符、10 分钟重复发送、声称附件却漏传、收件人白名单、小时配额及幂等单次提交。 |
 | **实时 Webhook 推送** | IMAP 采用 **IMAP IDLE 实时监听 + 60 秒兜底对账**，Graph/Gmail 采用 30 秒轻量轮询；SQLite 水位去重防历史刷爆与重启重推；公网 HTTPS + DNS 防 SSRF + HMAC-SHA256 签名。 |
 | **细粒度权限与跨人审批** | 支持 `member` / `approver` / `admin` 角色、邮箱级授权矩阵（`read`/`draft`/`organize`/`confirm`）、跨人待审批队列，以及按邮箱绑定的命名访问令牌。 |
@@ -60,7 +60,7 @@
 
 ### 新邮件 Webhook 可视化管理（`/settings/webhooks`）
 
-可视化配置回调地址、订阅事件、监听邮箱范围、按需附带主题或纯文本载荷，支持一键测试 Ping、密钥轮换与最近 50 条投递元数据追踪。
+可视化配置回调地址、订阅事件、监听邮箱范围、按需附带主题或纯文本载荷，支持一键测试 Ping、密钥轮换与最近 30 条投递元数据追踪。
 
 <img src="./docs/screenshots/webhooks.png" alt="Webhook 管理页" width="100%" />
 
@@ -82,7 +82,7 @@ flowchart LR
   end
 
   subgraph Core["Nx Inbox 服务 (Node.js 20 + TypeScript + Vue 3)"]
-    MCP["Streamable HTTP /mcp\n(12 个受 Scope 约束工具)"]
+    MCP["Streamable HTTP /mcp\n(18 个受 Scope 约束工具)"]
     API["REST API & Web 工作台\n(草稿闸门 / 审批 / 策略 / Webhook)"]
     Guard["发送闸门与出站守卫\n(占位符 / 白名单 / 配额 / 幂等)"]
     Watcher["混合新邮件监听\n(IMAP IDLE + 兜底对账 / OAuth 轮询)"]
@@ -221,6 +221,12 @@ NX_INBOX_CREDENTIALS_KEY=$(openssl rand -hex 32) \
 | `organize` | `organize` | 标记已读、星标、归档、移入垃圾箱或移动文件夹（不提供永久删除） |
 | `claim_messages` / `complete_claim` | `read` | 多消费者租约领取与完成，避免多个 Agent 重复处理同一封邮件 |
 | `send` | `send` | 仅对拥有 `send` scope 的独立服务令牌可见，且强制 `confirmed: true` |
+| `list_mailbox_connections` | 个人访问令牌 | 列出本人的 IMAP 与 OAuth 邮箱连接状态、SMTP 状态及 OAuth 可用性（不返回密码或密钥） |
+| `connect_imap_mailbox` | 个人访问令牌 | 连接并验证新的 IMAP 邮箱（支持密码与授权码，可选配置 SMTP） |
+| `update_imap_mailbox` | 个人访问令牌 | 更新已有 IMAP 邮箱主机、端口、账号、密码或 SMTP 配置并重新探测 |
+| `start_oauth_connect` | 个人访问令牌 | 为 `google` / `microsoft` / `outlook` 生成 OAuth 授权链接 |
+| `set_mailbox_enabled` | 个人访问令牌 | 启用或停用本人的 IMAP / OAuth 邮箱连接 |
+| `delete_mailbox_connection` | 个人访问令牌 | 删除本人的 IMAP / OAuth 邮箱连接（强制 `confirmed: true`） |
 
 > 完整 MCP / REST 路径、Scope 矩阵与错误码见 [`deploy/mcp-api.md`](./deploy/mcp-api.md)。
 
@@ -228,7 +234,7 @@ NX_INBOX_CREDENTIALS_KEY=$(openssl rand -hex 32) \
 
 ## 🔔 新邮件 Webhook 实时推送
 
-通过 Web 页面 **管理 → Webhook**（`/settings/webhooks`，仅浏览器登录会话可访问，拒绝 Bearer Token）即可配置：
+通过 Web 页面 **设置 → Webhook**（`/settings/webhooks`，仅浏览器登录会话可访问，拒绝 Bearer Token）即可配置：
 
 - **订阅事件**：`mail.received`（新邮件到达）、`draft.rejected`、`send.dry_run`、`send.submitted`、`send.failed`。
 - **载荷隐私控制**：`mail.received` 默认仅发送元数据（事件、时间、邮箱/连接/消息 ID、发件人、接收时间、是否有附件）；可按单条 Webhook 勾选附带主题或纯文本正文（上限 8192 字符，且绝不写入投递日志）。
@@ -267,13 +273,17 @@ export function verifySignature(rawBody, timestamp, signatureHeader, secret) {
 | `NX_INBOX_CREDENTIALS_KEY` | 无 | 32 字节 hex/base64，AES-256-GCM 加密自连邮箱与 Webhook 密钥 |
 | `NX_INBOX_AUTH_PATH` | `/var/lib/nx-inbox/accounts.sqlite` | 账号、连接、草稿、Webhook 与水位去重数据库路径 |
 | `NX_INBOX_AUDIT_PATH` | `/var/lib/nx-inbox/audit.sqlite` | 仅元数据审计日志数据库路径 |
+| `NX_INBOX_CACHE_PATH` | `$(dirname NX_INBOX_AUTH_PATH)/mail-cache.sqlite` | 可选：SQLite 邮件缓存路径；设为 `off` 或 `disabled` 可关闭缓存 |
 | `NX_INBOX_PUBLIC_BASE` | `/nx-inbox` | 站点访问前缀（根域名部署时设为 `/`） |
+| `NX_INBOX_TRUST_PROXY` | `false` | 置于可信反向代理后设为 `true`，从 `X-Forwarded-For` / `X-Real-IP` 读取真实 IP 用于限流 |
 | `NX_INBOX_COOKIE_SECURE` | `false` | 经 HTTPS 反代部署时建议设为 `true` |
 | `NX_INBOX_OPEN_REGISTRATION` | `false` | 是否允许自助注册（生产初始化完管理员后建议保持 `false`） |
 | `GOOGLE_CLIENT_ID` / `SECRET` / `REDIRECT_URI` | 无 | 可选：自建 Google OAuth 应用以接入 Gmail API |
 | `MS_CLIENT_ID` / `SECRET` / `REDIRECT_URI` / `MS_TENANT` | 无 | 可选：自建 Microsoft Entra 应用以接入 M365 / Outlook.com |
 | `CLAMAV_HOST` / `CLAMAV_PORT` | 无 | 可选：接入 ClamAV 扫描入站附件 |
 | `NX_INBOX_LLM_REVIEW` | `false` | 可选：启用 OpenAI 兼容模型做外发草稿离题审校 |
+| `NX_INBOX_LLM_REVIEW_FAIL_OPEN` | `false` | 可选：LLM 出站审校启用但服务不可用时是否放行（默认拦截并返回 503） |
+| `NX_INBOX_PUSH_RELAY_URL` | 无 | 可选：移动端 `apns_relay` / `fcm_relay` 零正文推送中继 HTTPS 地址 |
 
 ---
 

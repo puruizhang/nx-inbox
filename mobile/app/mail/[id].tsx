@@ -13,6 +13,7 @@ import {
   useWindowDimensions,
 } from "react-native";
 import { useQuery } from "@tanstack/react-query";
+import * as FileSystem from "expo-file-system";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import * as Sharing from "expo-sharing";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
@@ -22,7 +23,7 @@ import type { MailboxId, OrganizeAction } from "@contract/index";
 import { mobileApi, type MailboxItem, type PresentedMessage } from "@/api/client";
 import { extractEmailAddress } from "@/api/url-and-gate-utils";
 import { AppIcon } from "@/components/AppIcon";
-import { listCachedMailboxes } from "@/db/sqlite";
+import { deleteCachedMessageHeader, listCachedMailboxes } from "@/db/sqlite";
 import {
   buildSandboxedMailHtml,
   canDownloadAttachment,
@@ -217,6 +218,9 @@ export default function ReadMailScreen() {
         action,
         ...(destinationMailboxId ? { destinationMailboxId } : {}),
       });
+      if (action === "archive" || action === "junk" || action === "move") {
+        await deleteCachedMessageHeader(activeInstance.id, message.id).catch(() => undefined);
+      }
       void queryClient.invalidateQueries({ queryKey: ["inbox-headers"] });
       if (action === "mark_read" || action === "star" || action === "unstar") {
         const patch: Partial<PresentedMessage> =
@@ -273,6 +277,7 @@ export default function ReadMailScreen() {
     }
     const index = att.index ?? fallbackIndex;
     setDownloadingIndex(index);
+    let downloadedUri: string | null = null;
     try {
       const downloaded = await mobileApi.downloadAttachmentToCache(activeInstance.id, {
         messageId: message.id,
@@ -280,6 +285,7 @@ export default function ReadMailScreen() {
         index,
         fileName: att.name,
       });
+      downloadedUri = downloaded.uri;
       const canShare = await Sharing.isAvailableAsync();
       if (!canShare) {
         showToast("当前设备不支持文件分享/导出", true);
@@ -292,6 +298,9 @@ export default function ReadMailScreen() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : "附件下载失败", true);
     } finally {
+      if (downloadedUri) {
+        await FileSystem.deleteAsync(downloadedUri, { idempotent: true }).catch(() => undefined);
+      }
       setDownloadingIndex(null);
     }
   };

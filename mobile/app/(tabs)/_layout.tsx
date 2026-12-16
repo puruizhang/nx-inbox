@@ -16,15 +16,16 @@ export default function TabsLayout() {
   const insets = useSafeAreaInsets();
   const hydrated = useAppStore((s) => s.hydrated);
   const activeInstance = useActiveInstance();
+  const sessionExpiredInstanceId = useAppStore((s) => s.sessionExpiredInstanceId);
   const clockOffsets = useAppStore((s) => s.clockOffsetByInstance);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
-    if (hydrated && !activeInstance) {
+    if (hydrated && !activeInstance && !sessionExpiredInstanceId) {
       router.replace("/(auth)/login");
     }
-  }, [hydrated, activeInstance, router]);
+  }, [hydrated, activeInstance, sessionExpiredInstanceId, router]);
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 5000);

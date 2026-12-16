@@ -1,7 +1,8 @@
 import { chmodSync, existsSync } from "node:fs";
+import type { LookupAddress, LookupOptions } from "node:dns";
 import { lookup as dnsLookup } from "node:dns/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { isIP } from "node:net";
+import { isIP, type LookupFunction } from "node:net";
 import { dirname } from "node:path";
 import { isBlockedIpAddress, type DnsLookupFn } from "./webhook.js";
 
@@ -67,15 +68,21 @@ export async function readJsonBody(
   return parsed as Record<string, unknown>;
 }
 
+export function isProxyTrusted(): boolean {
+  return (process.env.NX_INBOX_TRUST_PROXY ?? "").trim().toLowerCase() === "true";
+}
+
 export function clientIp(req: IncomingMessage): string {
-  const headers = req.headers ?? {};
-  const forwarded = headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.trim()) {
-    return forwarded.split(",")[0].trim();
-  }
-  const realIp = headers["x-real-ip"];
-  if (typeof realIp === "string" && realIp.trim()) {
-    return realIp.trim();
+  if (isProxyTrusted()) {
+    const headers = req.headers ?? {};
+    const forwarded = headers["x-forwarded-for"];
+    if (typeof forwarded === "string" && forwarded.trim()) {
+      return forwarded.split(",")[0].trim();
+    }
+    const realIp = headers["x-real-ip"];
+    if (typeof realIp === "string" && realIp.trim()) {
+      return realIp.trim();
+    }
   }
   return req.socket?.remoteAddress ?? "unknown";
 }
@@ -123,7 +130,9 @@ export function isCrossSiteMutation(req: IncomingMessage): boolean {
     try {
       const originHost = new URL(origin).host.toLowerCase();
       const rawHost =
-        (typeof headers["x-forwarded-host"] === "string" && headers["x-forwarded-host"].split(",")[0].trim()) ||
+        (isProxyTrusted() &&
+          typeof headers["x-forwarded-host"] === "string" &&
+          headers["x-forwarded-host"].split(",")[0].trim()) ||
         (typeof headers.host === "string" && headers.host.trim()) ||
         "";
       if (rawHost && originHost !== rawHost.toLowerCase()) {
@@ -137,8 +146,9 @@ export function isCrossSiteMutation(req: IncomingMessage): boolean {
 }
 
 export class MailHostError extends Error {
+  readonly definiteNotSent = true;
   constructor(
-    readonly code: "invalid_host" | "private_address_blocked",
+    readonly code: "invalid_host" | "private_address_blocked" | "dns_failed",
     message: string,
   ) {
     super(message);
@@ -149,6 +159,39 @@ export class MailHostError extends Error {
 const defaultLookup: DnsLookupFn = (hostname) =>
   dnsLookup(hostname, { all: true, verbatim: true });
 
+function isPrivateMailHostEnvEnabled(): boolean {
+  return (process.env.NX_INBOX_ALLOW_PRIVATE_MAIL_HOSTS ?? "").trim().toLowerCase() === "true";
+}
+
+function isBlockedHostname(clean: string): boolean {
+  return (
+    clean === "localhost" ||
+    clean.endsWith(".localhost") ||
+    clean.endsWith(".local") ||
+    clean.endsWith(".internal")
+  );
+}
+
+export function assertSafeMailHostLiteral(
+  rawHost: string,
+  options: { allowPrivate?: boolean } = {},
+): string {
+  const host = rawHost.trim();
+  if (!host || host.length > 255 || /[\s/\\@\r\n\0]/.test(host)) {
+    throw new MailHostError("invalid_host", "邮件服务器主机名格式无效");
+  }
+  const allowPrivate = options.allowPrivate ?? isPrivateMailHostEnvEnabled();
+  if (allowPrivate) return host;
+  const clean = host.toLowerCase().replace(/^\[|\]$/g, "");
+  if (isBlockedHostname(clean)) {
+    throw new MailHostError("private_address_blocked", "不允许连接本地或内网邮件主机");
+  }
+  if (isIP(clean) !== 0 && isBlockedIpAddress(clean)) {
+    throw new MailHostError("private_address_blocked", "不允许连接回环、内网或保留地址");
+  }
+  return host;
+}
+
 export async function assertSafeMailHost(
   rawHost: string,
   options: { lookup?: DnsLookupFn; allowPrivate?: boolean } = {},
@@ -157,18 +200,11 @@ export async function assertSafeMailHost(
   if (!host || host.length > 255 || /[\s/\\@\r\n\0]/.test(host)) {
     throw new MailHostError("invalid_host", "邮件服务器主机名格式无效");
   }
-  const allowPrivate =
-    options.allowPrivate ??
-    (process.env.NX_INBOX_ALLOW_PRIVATE_MAIL_HOSTS ?? "").trim().toLowerCase() === "true";
+  const allowPrivate = options.allowPrivate ?? isPrivateMailHostEnvEnabled();
   if (allowPrivate) return host;
 
   const clean = host.toLowerCase().replace(/^\[|\]$/g, "");
-  if (
-    clean === "localhost" ||
-    clean.endsWith(".localhost") ||
-    clean.endsWith(".local") ||
-    clean.endsWith(".internal")
-  ) {
+  if (isBlockedHostname(clean)) {
     throw new MailHostError("private_address_blocked", "不允许连接本地或内网邮件主机");
   }
 
@@ -185,17 +221,150 @@ export async function assertSafeMailHost(
   }
 
   const lookup = options.lookup ?? defaultLookup;
+  let records: Array<{ address: string; family: number }>;
   try {
-    const records = await lookup(clean);
-    if (records.some((record) => isBlockedIpAddress(record.address))) {
-      throw new MailHostError("private_address_blocked", "邮件主机解析到了受限的私有或本地地址");
-    }
-  } catch (error) {
-    if (error instanceof MailHostError) throw error;
-    // Allow unresolvable hosts to fall through to connection check so offline tests and
-    // transient DNS errors keep existing error semantics without leaking SSRF access.
+    records = await lookup(clean);
+  } catch {
+    throw new MailHostError("dns_failed", "无法解析邮件服务器域名");
+  }
+  if (!records.length) {
+    throw new MailHostError("dns_failed", "无法解析邮件服务器域名");
+  }
+  if (records.some((record) => isBlockedIpAddress(record.address))) {
+    throw new MailHostError("private_address_blocked", "邮件主机解析到了受限的私有或本地地址");
   }
   return host;
+}
+
+export type ResolvedMailHost = {
+  host: string;
+  address: string;
+  family: number;
+  servername?: string;
+};
+
+export async function resolveSafeMailHost(
+  rawHost: string,
+  options: { lookup?: DnsLookupFn; allowPrivate?: boolean } = {},
+): Promise<ResolvedMailHost> {
+  const host = rawHost.trim();
+  if (!host || host.length > 255 || /[\s/\\@\r\n\0]/.test(host)) {
+    throw new MailHostError("invalid_host", "邮件服务器主机名格式无效");
+  }
+  const allowPrivate = options.allowPrivate ?? isPrivateMailHostEnvEnabled();
+  const clean = host.toLowerCase().replace(/^\[|\]$/g, "");
+  const ipVersion = isIP(clean);
+  if (ipVersion !== 0) {
+    if (!allowPrivate && isBlockedIpAddress(clean)) {
+      throw new MailHostError("private_address_blocked", "不允许连接回环、内网或保留地址");
+    }
+    return { host, address: clean, family: ipVersion };
+  }
+  if (!allowPrivate && isBlockedHostname(clean)) {
+    throw new MailHostError("private_address_blocked", "不允许连接本地或内网邮件主机");
+  }
+  const lookup = options.lookup ?? defaultLookup;
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await lookup(clean);
+  } catch {
+    throw new MailHostError("dns_failed", "无法解析邮件服务器域名");
+  }
+  if (!records.length) {
+    throw new MailHostError("dns_failed", "无法解析邮件服务器域名");
+  }
+  if (!allowPrivate && records.some((record) => isBlockedIpAddress(record.address))) {
+    throw new MailHostError("private_address_blocked", "邮件主机解析到了受限的私有或本地地址");
+  }
+  const first = records[0];
+  return {
+    host,
+    address: first.address,
+    family: first.family,
+    servername: host,
+  };
+}
+
+export function createSafeDnsLookup(options: {
+  lookup?: DnsLookupFn;
+  allowPrivate?: boolean;
+  respectMailHostEnv?: boolean;
+} = {}): LookupFunction {
+  const lookupFn = options.lookup ?? defaultLookup;
+  return (hostname, lookupOptions, callback) => {
+    const opts: LookupOptions =
+      typeof lookupOptions === "number"
+        ? { family: lookupOptions }
+        : (lookupOptions ?? {});
+    const allowPrivate =
+      options.allowPrivate ??
+      (options.respectMailHostEnv === true ? isPrivateMailHostEnvEnabled() : false);
+    const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (!clean) {
+      callback(new MailHostError("invalid_host", "邮件服务器主机名格式无效"), "", 4);
+      return;
+    }
+    if (!allowPrivate && isBlockedHostname(clean)) {
+      callback(new MailHostError("private_address_blocked", "不允许连接本地或内网邮件主机"), "", 4);
+      return;
+    }
+    const ipVersion = isIP(clean);
+    if (ipVersion !== 0) {
+      if (!allowPrivate && isBlockedIpAddress(clean)) {
+        callback(new MailHostError("private_address_blocked", "不允许连接回环、内网或保留地址"), "", 4);
+        return;
+      }
+      if (opts.all) {
+        callback(null, [{ address: clean, family: ipVersion }] as LookupAddress[]);
+      } else {
+        callback(null, clean, ipVersion);
+      }
+      return;
+    }
+    void lookupFn(clean)
+      .then((records) => {
+        if (!records.length) {
+          const err = Object.assign(new MailHostError("dns_failed", "无法解析目标主机域名"), {
+            code: "ENOTFOUND",
+          });
+          callback(err, "", 4);
+          return;
+        }
+        if (!allowPrivate && records.some((record) => isBlockedIpAddress(record.address))) {
+          callback(
+            new MailHostError("private_address_blocked", "目标主机解析到了受限的私有或本地地址"),
+            "",
+            4,
+          );
+          return;
+        }
+        const family = typeof opts.family === "number" && (opts.family === 4 || opts.family === 6)
+          ? opts.family
+          : 0;
+        const filtered = family ? records.filter((record) => record.family === family) : records;
+        if (!filtered.length) {
+          const err = Object.assign(new MailHostError("dns_failed", "无法解析目标主机域名"), {
+            code: "ENOTFOUND",
+          });
+          callback(err, "", 4);
+          return;
+        }
+        if (opts.all) {
+          callback(
+            null,
+            filtered.map((record) => ({ address: record.address, family: record.family })),
+          );
+        } else {
+          callback(null, filtered[0].address, filtered[0].family);
+        }
+      })
+      .catch(() => {
+        const err = Object.assign(new MailHostError("dns_failed", "无法解析目标主机域名"), {
+          code: "ENOTFOUND",
+        });
+        callback(err, "", 4);
+      });
+  };
 }
 
 export class SlidingWindowRateLimiter {

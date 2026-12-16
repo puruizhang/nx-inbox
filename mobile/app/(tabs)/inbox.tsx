@@ -28,6 +28,7 @@ import {
   type ConnectionSummaryItem,
 } from "@/components/ConnectionFolderSheet";
 import {
+  deleteCachedMessageHeader,
   listCachedMailboxes,
   listCachedMessageHeaders,
   replaceMailboxesCache,
@@ -384,6 +385,7 @@ export default function InboxScreen() {
           mailboxId: pending.message.mailboxId,
           action: "archive",
         });
+        await deleteCachedMessageHeader(pending.instanceId, pending.message.id).catch(() => undefined);
         void queryClient.invalidateQueries({ queryKey: ["inbox-headers"] });
       } catch (err) {
         setHiddenArchiveKeys((prev) => {

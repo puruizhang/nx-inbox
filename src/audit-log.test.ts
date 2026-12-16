@@ -65,6 +65,10 @@ test("audit list is scoped to one actor and drops body, subject, tokens and pass
     });
     assert.deepEqual(filtered.map((row) => row.draftId), ["draft_new"]);
     assert.deepEqual(log.list({ actor: "user-b", limit: 100 }).map((row) => row.actor), ["user-b"]);
+    assert.deepEqual(
+      log.list({ limit: 100 }).map((row) => row.actor),
+      ["user-a", "user-b", "user-a"],
+    );
   } finally {
     log.close();
     rmSync(directory, { recursive: true, force: true });

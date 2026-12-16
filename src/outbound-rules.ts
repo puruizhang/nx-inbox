@@ -1,3 +1,5 @@
+import { splitReplyAndQuote } from "./signature.js";
+
 export const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
 
 const PLACEHOLDER = /\{[A-Za-z_][A-Za-z0-9_]*\}/;
@@ -11,12 +13,19 @@ export const OUTBOUND_RULE_MESSAGES = {
 
 export type OutboundRuleCode = keyof typeof OUTBOUND_RULE_MESSAGES;
 
+export function freshDraftBody(text: string): string {
+  const { replyBody } = splitReplyAndQuote(text);
+  const sigMatch = /(?:^|\n)-- (?:\n|$)/.exec(replyBody);
+  return (sigMatch ? replyBody.slice(0, sigMatch.index) : replyBody).trimEnd();
+}
+
 export function contentRuleCode(input: {
   subject: string;
   text: string;
 }): OutboundRuleCode | null {
   if (!input.text.trim()) return "empty_body";
-  if (PLACEHOLDER.test(input.subject) || PLACEHOLDER.test(input.text))
+  const body = freshDraftBody(input.text);
+  if (PLACEHOLDER.test(input.subject) || PLACEHOLDER.test(body))
     return "leftover_placeholder";
   return null;
 }
@@ -35,7 +44,8 @@ export function attachmentClaimCode(input: {
   attachmentCount: number;
 }): "claimed_attachment" | null {
   if (input.attachmentCount > 0) return null;
-  if (mentionsAttachment(input.subject) || mentionsAttachment(input.text))
+  const body = freshDraftBody(input.text);
+  if (mentionsAttachment(input.subject) || mentionsAttachment(body))
     return "claimed_attachment";
   return null;
 }

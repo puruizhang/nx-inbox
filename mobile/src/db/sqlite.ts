@@ -5,6 +5,7 @@ import type {
   MemberRole,
   SessionId,
 } from "@contract/index";
+import { PUSH_PREF_KEYS, scopedPushPrefKey } from "@/push/push-utils";
 
 export interface ServerInstanceRecord {
   id: InstanceId;
@@ -220,10 +221,13 @@ export async function updateInstanceSessionMeta(
 
 export async function deleteInstanceCascade(id: InstanceId): Promise<void> {
   const db = await getDatabase();
+  const prefKeys = PUSH_PREF_KEYS.map((key) => scopedPushPrefKey(key, id));
+  const placeholders = prefKeys.map(() => "?").join(", ");
   await db.withTransactionAsync(async () => {
     await db.runAsync("DELETE FROM message_headers_cache WHERE instance_id = ?", [id]);
     await db.runAsync("DELETE FROM mailboxes_cache WHERE instance_id = ?", [id]);
     await db.runAsync("DELETE FROM instances WHERE id = ?", [id]);
+    await db.runAsync(`DELETE FROM preferences WHERE key IN (${placeholders})`, prefKeys);
   });
 }
 
@@ -362,6 +366,17 @@ export async function upsertMessageHeadersCache(
       [instanceId, instanceId],
     );
   });
+}
+
+export async function deleteCachedMessageHeader(
+  instanceId: InstanceId,
+  messageId: string,
+): Promise<void> {
+  const db = await getDatabase();
+  await db.runAsync(
+    "DELETE FROM message_headers_cache WHERE instance_id = ? AND message_id = ?",
+    [instanceId, messageId],
+  );
 }
 
 export async function listCachedMessageHeaders(

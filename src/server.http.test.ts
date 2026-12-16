@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, after } from "node:test";
+import { createServer as createTcpServer } from "node:net";
 import { request, type Server } from "node:http";
 import Database from "better-sqlite3";
 import {
@@ -878,13 +879,13 @@ test("concurrent confirmations submit exactly once", async () => {
   }
 });
 
-test("a transport failure restores prepared state and a later confirmation can succeed", async () => {
+test("a definite pre-connect transport failure restores prepared state and a later confirmation can succeed", async () => {
   process.env.NX_INBOX_SEND_DRY_RUN = "false";
   try {
     let failing = true;
     const app = await startApp({
       smtpTransportFactory: () => async () => {
-        if (failing) throw new Error("smtp down");
+        if (failing) throw Object.assign(new Error("smtp down"), { code: "ECONNREFUSED" });
         return { providerMessageId: "smtp-retry-ok" };
       },
     });
@@ -918,6 +919,61 @@ test("a transport failure restores prepared state and a later confirmation can s
     assert.equal(retried.body.providerMessageId, "smtp-retry-ok");
     app.close();
   } finally {
+    delete process.env.NX_INBOX_SEND_DRY_RUN;
+  }
+});
+
+test("an ambiguous transport failure locks draft as send_unknown (409) across restart and never resends", async () => {
+  process.env.NX_INBOX_SEND_DRY_RUN = "false";
+  let transportCalls = 0;
+  try {
+    const app = await startApp({
+      smtpTransportFactory: () => async () => {
+        transportCalls += 1;
+        throw Object.assign(new Error("socket timed out after DATA"), { code: "ETIMEDOUT" });
+      },
+    });
+    const draft = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionA,
+      body: prepareBody(REAL_SEND_MAILBOX_ID, { idempotency_key: "unknown-http-1", subject: "未知结果防重" }),
+    });
+    const draftId = draft.body.draftId;
+    const first = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${draftId}/send`,
+      headers: sessionA,
+      body: { confirmed: true },
+    });
+    assert.equal(first.status, 409);
+    assert.equal(first.body.error, "send_outcome_unknown");
+    assert.equal(transportCalls, 1);
+
+    const detail = await call(app, { path: `/api/mail/drafts/${draftId}`, headers: sessionA });
+    assert.equal(detail.body.draft.status, "send_unknown");
+    app.close();
+
+    const restarted = await startApp({
+      smtpTransportFactory: () => async () => {
+        transportCalls += 1;
+        return { providerMessageId: "must-not-resend" };
+      },
+    });
+    const retry = await call(restarted, {
+      method: "POST",
+      path: `/api/mail/drafts/${draftId}/send`,
+      headers: sessionA,
+      body: { confirmed: true },
+    });
+    assert.equal(retry.status, 409);
+    assert.equal(retry.body.error, "send_outcome_unknown");
+    assert.equal(transportCalls, 1);
+    restarted.close();
+  } finally {
+    const db = new Database(process.env.NX_INBOX_AUTH_PATH!);
+    db.prepare("DELETE FROM drafts WHERE owner='user-a' AND idempotency_key='unknown-http-1'").run();
+    db.close();
     delete process.env.NX_INBOX_SEND_DRY_RUN;
   }
 });
@@ -1744,79 +1800,99 @@ test("outbound rules block placeholder and duplicate sends without using quota",
   }
 });
 
-test("audit query returns only the caller's rows and never the body or secrets", async () => {
+test("audit query returns team-wide rows for admins, supports operator email/ID filter and mailbox actions, and never leaks secrets", async () => {
   const app = await startApp();
-  const created = await call(app, {
-    method: "POST",
-    path: "/api/mail/drafts",
-    headers: sessionA,
-    body: prepareBody(USER_MAILBOX_ID, {
-      idempotency_key: "audit-list-1",
-      subject: "审计列表主题不应出现",
-      text: "审计列表正文不应出现",
-    }),
-  });
-  const anonymous = await call(app, { path: "/api/audit" });
-  assert.equal(anonymous.status, 401);
-  const memberAudit = await call(app, { path: "/api/audit", headers: sessionB });
-  assert.equal(memberAudit.status, 403);
-  assert.equal(memberAudit.body.error, "admin_required");
+  try {
+    const created = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionA,
+      body: prepareBody(USER_MAILBOX_ID, {
+        idempotency_key: "audit-list-1",
+        subject: "审计列表主题不应出现",
+        text: "审计列表正文不应出现",
+      }),
+    });
+    const anonymous = await call(app, { path: "/api/audit" });
+    assert.equal(anonymous.status, 401);
+    const memberAudit = await call(app, { path: "/api/audit", headers: sessionB });
+    assert.equal(memberAudit.status, 403);
+    assert.equal(memberAudit.body.error, "admin_required");
 
-  const db = new Database(process.env.NX_INBOX_AUDIT_PATH!);
-  db.prepare("INSERT INTO audit (at, action, tool, actor, metadata) VALUES (?, ?, ?, ?, ?)").run(
-    "2026-12-01T00:00:00.000Z",
-    "send_rejected",
-    "send",
-    "user-a",
-    JSON.stringify({
-      draftId: "draft_poison",
-      mailboxId: "box-poison",
-      reason: "duplicate",
-      subject: "泄漏主题-poison-subject",
-      text: "泄漏正文-poison-body",
-      token: "poison-token",
-      password: "poison-password",
-    }),
-  );
-  db.prepare("INSERT INTO audit (at, action, tool, actor, metadata) VALUES (?, ?, ?, ?, ?)").run(
-    "2026-12-01T00:01:00.000Z",
-    "message_read",
-    "read",
-    "user-b",
-    JSON.stringify({ messageId: "only-b", mailboxId: "box-b" }),
-  );
-  db.close();
+    const db = new Database(process.env.NX_INBOX_AUDIT_PATH!);
+    db.prepare("INSERT INTO audit (at, action, tool, actor, metadata) VALUES (?, ?, ?, ?, ?)").run(
+      "2026-12-01T00:00:00.000Z",
+      "send_rejected",
+      "send",
+      "user-a",
+      JSON.stringify({
+        draftId: "draft_poison",
+        mailboxId: "box-poison",
+        reason: "duplicate",
+        subject: "泄漏主题-poison-subject",
+        text: "泄漏正文-poison-body",
+        token: "poison-token",
+        password: "poison-password",
+      }),
+    );
+    db.prepare("INSERT INTO audit (at, action, tool, actor, metadata) VALUES (?, ?, ?, ?, ?)").run(
+      "2026-12-01T00:01:00.000Z",
+      "message_read",
+      "read",
+      "user-b",
+      JSON.stringify({ messageId: "only-b", mailboxId: "box-b" }),
+    );
+    db.close();
 
-  const own = await call(app, { path: "/api/audit?action=draft_prepared", headers: sessionA });
-  assert.equal(own.status, 200);
-  assert.equal(own.body.records.every((row: { action: string; actor: string }) => row.action === "draft_prepared" && row.actor === "user-a"), true);
-  assert.equal(own.body.records.some((row: { draftId: string }) => row.draftId === created.body.draftId), true);
-  const raw = JSON.stringify(own.body);
-  assert.equal(raw.includes("审计列表主题不应出现"), false);
-  assert.equal(raw.includes("审计列表正文不应出现"), false);
+    const own = await call(app, { path: "/api/audit?action=draft_prepared&operator=user-a", headers: sessionA });
+    assert.equal(own.status, 200);
+    assert.equal(own.body.records.every((row: { action: string; actor: string }) => row.action === "draft_prepared" && row.actor === "user-a"), true);
+    assert.equal(own.body.records.some((row: { draftId: string }) => row.draftId === created.body.draftId), true);
+    const raw = JSON.stringify(own.body);
+    assert.equal(raw.includes("审计列表主题不应出现"), false);
+    assert.equal(raw.includes("审计列表正文不应出现"), false);
 
-  const poisoned = await call(app, { path: "/api/audit", headers: sessionA });
-  const poison = poisoned.body.records.find((row: { draftId: string | null }) => row.draftId === "draft_poison");
-  assert.ok(poison);
-  assert.equal(poison.reason, "duplicate");
-  assert.equal(poison.mailboxId, "box-poison");
-  assert.equal("subject" in poison, false);
-  assert.equal("text" in poison, false);
-  assert.equal("metadata" in poison, false);
-  const poisonRaw = JSON.stringify(poisoned.body);
-  assert.equal(poisonRaw.includes("poison-subject"), false);
-  assert.equal(poisonRaw.includes("poison-body"), false);
-  assert.equal(poisonRaw.includes("poison-token"), false);
-  assert.equal(poisonRaw.includes("poison-password"), false);
-  assert.equal(poisonRaw.includes("only-b"), false);
+    // Team-wide query (empty operator) includes user-b rows for admin while still stripping sensitive fields
+    const teamWide = await call(app, { path: "/api/audit", headers: sessionA });
+    assert.equal(teamWide.status, 200);
+    const poison = teamWide.body.records.find((row: { draftId: string | null }) => row.draftId === "draft_poison");
+    assert.ok(poison);
+    assert.equal(poison.reason, "duplicate");
+    assert.equal(poison.mailboxId, "box-poison");
+    assert.equal("subject" in poison, false);
+    assert.equal("text" in poison, false);
+    assert.equal("metadata" in poison, false);
+    const teamRaw = JSON.stringify(teamWide.body);
+    assert.equal(teamRaw.includes("poison-subject"), false);
+    assert.equal(teamRaw.includes("poison-body"), false);
+    assert.equal(teamRaw.includes("poison-token"), false);
+    assert.equal(teamRaw.includes("poison-password"), false);
+    assert.equal(teamWide.body.records.some((row: { actor: string; mailboxId: string | null }) => row.actor === "user-b" && row.mailboxId === "box-b"), true);
 
-  const widened = await call(app, { path: "/api/audit?operator=user-b", headers: sessionA });
-  assert.equal(widened.status, 200);
-  assert.deepEqual(widened.body.records, []);
-  const invalid = await call(app, { path: "/api/audit?action=drop_table", headers: sessionA });
-  assert.equal(invalid.status, 400);
-  assert.equal(invalid.body.error, "invalid_action");
-  app.close();
+    // Filter by actor ID or member email
+    for (const op of ["user-b", "b@example.invalid"]) {
+      const byOperator = await call(app, {
+        path: `/api/audit?operator=${encodeURIComponent(op)}`,
+        headers: sessionA,
+      });
+      assert.equal(byOperator.status, 200);
+      assert.ok(byOperator.body.records.length > 0);
+      assert.equal(byOperator.body.records.every((row: { actor: string }) => row.actor === "user-b"), true);
+      assert.equal(byOperator.body.records.some((row: { mailboxId: string | null }) => row.mailboxId === "box-b"), true);
+    }
+
+    // Mailbox config audit actions are valid query actions
+    for (const action of ["mailbox_connected", "mailbox_updated", "mailbox_state_changed", "mailbox_deleted"]) {
+      const res = await call(app, { path: `/api/audit?action=${action}`, headers: sessionA });
+      assert.equal(res.status, 200);
+    }
+
+    const invalid = await call(app, { path: "/api/audit?action=drop_table", headers: sessionA });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.error, "invalid_action");
+  } finally {
+    app.close();
+  }
 });
 
 test("prepare_draft accepts a connectionId and sent drafts return empty ruleWarnings", async () => {
@@ -1873,5 +1949,803 @@ test("prepare_draft accepts a connectionId and sent drafts return empty ruleWarn
     app.close();
   } finally {
     delete process.env.NX_INBOX_SEND_DRY_RUN;
+  }
+});
+
+test("MCP prepare_draft validates replyToMessageId, rejects missing or foreign messages, and emits SMTP reply headers", async () => {
+  process.env.NX_INBOX_SEND_DRY_RUN = "false";
+  const archiveSuffix = Buffer.from("Archive").toString("base64url");
+  const archiveMailboxId = `a-two-${archiveSuffix}`;
+  const origListMailboxes = patchable.listMailboxes;
+  const origRead = ImapSmtpProvider.prototype.read;
+  const clock = new Date("2041-02-01T00:00:00.000Z");
+
+  patchable.listMailboxes = async function (this: unknown): Promise<Mailbox[]> {
+    const config = (this as PatchableProvider).suppliedConfig;
+    if (!config) return [];
+    const base: Mailbox[] = [
+      {
+        id: `${config.idPrefix ?? "imap"}-${USER_MAILBOX_SUFFIX}`,
+        displayName: "INBOX",
+        address: config.address ?? "",
+        provider: "imap",
+        status: "connected",
+        connectionId: config.idPrefix,
+        folderRole: "inbox",
+      },
+    ];
+    if (config.idPrefix === "a-two") {
+      base.push({
+        id: archiveMailboxId,
+        displayName: "Archive",
+        address: config.address ?? "",
+        provider: "imap",
+        status: "connected",
+        connectionId: "a-two",
+        folderRole: "archive",
+      });
+    }
+    return base;
+  };
+  ImapSmtpProvider.prototype.read = async function (messageId: string, mailboxId?: string) {
+    if (messageId === "a-two-msg-101" && mailboxId === REAL_SEND_MAILBOX_ID) {
+      return {
+        id: "a-two-msg-101",
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        subject: "合同审核",
+        from: "client@example.invalid",
+        to: ["a-two@example.test"],
+        receivedAt: "2041-01-31T10:00:00.000Z",
+        labels: ["INBOX"],
+        text: "请确认附件合同条款。",
+        internetMessageId: "<contract-101@client.example.invalid>",
+        references: ["<contract-root@client.example.invalid>"],
+      };
+    }
+    if (messageId === "a-two-msg-202" && mailboxId === archiveMailboxId) {
+      return {
+        id: "a-two-msg-202",
+        mailboxId: archiveMailboxId,
+        subject: "归档项目沟通",
+        from: "pm@example.invalid",
+        to: ["a-two@example.test"],
+        receivedAt: "2041-01-30T10:00:00.000Z",
+        labels: ["Archive"],
+        text: "归档里的原邮件。",
+        internetMessageId: "<archive-202@pm.example.invalid>",
+      };
+    }
+    return null;
+  };
+
+  try {
+    const app = await startApp({ now: () => clock });
+
+    const listed = await mcp(app, "personal-a", "tools/list", {});
+    const prepareTool = (listed.body.result.tools as Array<{ name: string; inputSchema: { properties: Record<string, { description?: string }> } }>)
+      .find((tool) => tool.name === "prepare_draft");
+    assert.ok(prepareTool?.inputSchema.properties.replyToMessageId?.description);
+    assert.ok(prepareTool?.inputSchema.properties.replyToMailboxId?.description);
+
+    const bogus = await mcp(app, "personal-a", "tools/call", {
+      name: "prepare_draft",
+      arguments: {
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        to: ["client@example.invalid"],
+        subject: "Re: 不存在",
+        text: "测试无效 replyToMessageId",
+        replyToMessageId: "bogus-id-xyz",
+        idempotency_key: "reply-bogus-1",
+      },
+    });
+    assert.equal(bogus.status, 200);
+    assert.match(bogus.body.error.message, /not_found/);
+
+    const blank = await mcp(app, "personal-a", "tools/call", {
+      name: "prepare_draft",
+      arguments: {
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        to: ["client@example.invalid"],
+        subject: "Re: 空白",
+        text: "测试空白 replyToMessageId",
+        replyToMessageId: "   ",
+        idempotency_key: "reply-blank-1",
+      },
+    });
+    assert.equal(blank.status, 200);
+    assert.match(blank.body.error.message, /invalid_request/);
+
+    const foreignConn = await mcp(app, "personal-a", "tools/call", {
+      name: "prepare_draft",
+      arguments: {
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        to: ["client@example.invalid"],
+        subject: "Re: 跨连接",
+        text: "不能跨邮箱连接回复",
+        replyToMessageId: "a-one-msg-1",
+        idempotency_key: "reply-foreign-1",
+      },
+    });
+    assert.equal(foreignConn.status, 200);
+    assert.match(foreignConn.body.error.message, /mailbox_forbidden/);
+
+    const prepared = await mcp(app, "personal-a", "tools/call", {
+      name: "prepare_draft",
+      arguments: {
+        mailboxId: "a-two",
+        to: ["client@example.invalid"],
+        subject: "Re: 合同审核",
+        text: "条款已确认，可以签署。",
+        replyToMessageId: "a-two-msg-101",
+        idempotency_key: "reply-valid-1",
+      },
+    });
+    assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+    const draft = prepared.body.result.structuredContent;
+    assert.equal(draft.status, "prepared");
+    assert.equal(draft.replyToMessageId, "a-two-msg-101");
+    assert.equal(draft.inReplyTo, "<contract-101@client.example.invalid>");
+    assert.deepEqual(draft.references, [
+      "<contract-root@client.example.invalid>",
+      "<contract-101@client.example.invalid>",
+    ]);
+
+    const replay = await mcp(app, "personal-a", "tools/call", {
+      name: "prepare_draft",
+      arguments: {
+        mailboxId: "a-two",
+        to: ["client@example.invalid"],
+        subject: "Re: 合同审核",
+        text: "条款已确认，可以签署。",
+        replyToMessageId: "a-two-msg-101",
+        idempotency_key: "reply-valid-1",
+      },
+    });
+    assert.equal(replay.body.result.structuredContent.draftId, draft.draftId);
+    assert.equal(replay.body.result.structuredContent.created, false);
+    assert.equal(replay.body.result.structuredContent.inReplyTo, "<contract-101@client.example.invalid>");
+
+    const inspected = await mcp(app, "personal-a", "tools/call", {
+      name: "get_draft",
+      arguments: { draftId: draft.draftId },
+    });
+    assert.equal(inspected.body.result.structuredContent.draft.replyToMessageId, "a-two-msg-101");
+    assert.equal(inspected.body.result.structuredContent.draft.inReplyTo, "<contract-101@client.example.invalid>");
+    assert.deepEqual(inspected.body.result.structuredContent.draft.references, [
+      "<contract-root@client.example.invalid>",
+      "<contract-101@client.example.invalid>",
+    ]);
+
+    const smtpBefore = smtpCalls(SMTP_A);
+    const sent = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${draft.draftId}/send`,
+      headers: sessionA,
+      body: { confirmed: true },
+    });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(sent.body.sent, true);
+    assert.equal(smtpCalls(SMTP_A), smtpBefore + 1);
+    const delivered = smtpMailLog.at(-1)!.mail;
+    assert.equal(delivered.replyToMessageId, "a-two-msg-101");
+    assert.equal(delivered.inReplyTo, "<contract-101@client.example.invalid>");
+    assert.deepEqual(delivered.references, [
+      "<contract-root@client.example.invalid>",
+      "<contract-101@client.example.invalid>",
+    ]);
+
+    const archiveReply = await mcp(app, "personal-a", "tools/call", {
+      name: "prepare_draft",
+      arguments: {
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        to: ["pm@example.invalid"],
+        subject: "Re: 归档项目沟通",
+        text: "回复归档文件夹中的原邮件。",
+        replyToMessageId: "a-two-msg-202",
+        replyToMailboxId: archiveMailboxId,
+        idempotency_key: "reply-archive-1",
+      },
+    });
+    assert.equal(archiveReply.status, 200, JSON.stringify(archiveReply.body));
+    assert.equal(archiveReply.body.result.structuredContent.inReplyTo, "<archive-202@pm.example.invalid>");
+    assert.deepEqual(archiveReply.body.result.structuredContent.references, [
+      "<archive-202@pm.example.invalid>",
+    ]);
+
+    app.close();
+  } finally {
+    patchable.listMailboxes = origListMailboxes;
+    ImapSmtpProvider.prototype.read = origRead;
+    delete process.env.NX_INBOX_SEND_DRY_RUN;
+  }
+});
+
+test("per-mailbox signatures configure independently, expose to API/UI, apply above reply quotes, and honor overrides", async () => {
+  process.env.NX_INBOX_SEND_DRY_RUN = "false";
+  const clock = new Date("2041-03-01T00:00:00.000Z");
+  const app = await startApp({ now: () => clock });
+  try {
+    // 1. Non-owner cannot set signature; invalid payloads are rejected with 400
+    assert.equal(
+      (
+        await call(app, {
+          method: "POST",
+          path: "/api/account/mailboxes/a-one/signature",
+          headers: sessionB,
+          body: { signature: "入侵签名" },
+        })
+      ).status,
+      404,
+    );
+    for (const invalidBody of [
+      {},
+      { signature: 123 },
+      { signature: "bad\x00sig" },
+      { signature: "x".repeat(2001) },
+      { enabled: "false" },
+    ]) {
+      const bad = await call(app, {
+        method: "POST",
+        path: "/api/account/mailboxes/a-one/signature",
+        headers: sessionA,
+        body: invalidBody,
+      });
+      assert.equal(bad.status, 400, JSON.stringify({ invalidBody, bad }));
+      assert.equal(bad.body.error, "invalid_request");
+    }
+
+    // 2. Owner configures independent signatures on a-one and a-two
+    const setOne = await call(app, {
+      method: "POST",
+      path: "/api/account/mailboxes/a-one/signature",
+      headers: sessionA,
+      body: { signature: "签名一号\r\nAlice  \r\n" },
+    });
+    assert.equal(setOne.status, 200);
+    assert.deepEqual(setOne.body, {
+      ok: true,
+      connectionId: "a-one",
+      signature: "签名一号\nAlice",
+      signatureEnabled: true,
+    });
+
+    const setTwo = await call(app, {
+      method: "POST",
+      path: "/api/account/mailboxes/a-two/signature",
+      headers: sessionA,
+      body: { signature: "-- \n签名二号\nWork" },
+    });
+    assert.equal(setTwo.status, 200);
+    assert.deepEqual(setTwo.body, {
+      ok: true,
+      connectionId: "a-two",
+      signature: "--\n签名二号\nWork",
+      signatureEnabled: true,
+    });
+
+    // 3. OAuth connection supports signatures and deleteMailboxConnection cleans up mailbox_signatures
+    const db = new Database(process.env.NX_INBOX_AUTH_PATH!);
+    db.prepare(
+      "INSERT INTO user_oauth_connections (id,user_id,provider,address,refresh_token_cipher,scope,status,enabled,created_at,updated_at,tenant) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+    ).run(
+      "a-oauth-sig",
+      "user-a",
+      "google",
+      "oauth-sig@gmail.test",
+      encryptForTest("oauth-refresh"),
+      "openid email",
+      "connected",
+      1,
+      "",
+      "",
+      "google",
+    );
+    db.close();
+
+    const setOauth = await call(app, {
+      method: "POST",
+      path: "/api/account/mailboxes/a-oauth-sig/signature",
+      headers: sessionA,
+      body: { signature: "Gmail Signature" },
+    });
+    assert.equal(setOauth.status, 200);
+    assert.equal(setOauth.body.signature, "Gmail Signature");
+
+    // 4. Account mailbox list & MCP list_mailbox_connections include signatures
+    const acctList = await call(app, { path: "/api/account/mailboxes", headers: sessionA });
+    assert.equal(acctList.status, 200);
+    const acctOne = (acctList.body.mailboxes as Array<Record<string, unknown>>).find((m) => m.id === "a-one");
+    const acctTwo = (acctList.body.mailboxes as Array<Record<string, unknown>>).find((m) => m.id === "a-two");
+    const acctThree = (acctList.body.mailboxes as Array<Record<string, unknown>>).find((m) => m.id === "a-three");
+    const acctOauth = (acctList.body.oauth as Array<Record<string, unknown>>).find((m) => m.id === "a-oauth-sig");
+    assert.equal(acctOne?.signature, "签名一号\nAlice");
+    assert.equal(acctOne?.signatureEnabled, true);
+    assert.equal(acctTwo?.signature, "--\n签名二号\nWork");
+    assert.equal(acctTwo?.signatureEnabled, true);
+    assert.equal(acctThree?.signature, "");
+    assert.equal(acctThree?.signatureEnabled, true);
+    assert.equal(acctOauth?.signature, "Gmail Signature");
+    assert.equal(acctOauth?.signatureEnabled, true);
+
+    const mcpConns = await mcp(app, "personal-a", "tools/call", {
+      name: "list_mailbox_connections",
+      arguments: {},
+    });
+    assert.equal(mcpConns.status, 200);
+    const mcpOne = (mcpConns.body.result.structuredContent.mailboxes as Array<Record<string, unknown>>).find((m) => m.id === "a-one");
+    const mcpOauth = (mcpConns.body.result.structuredContent.oauth as Array<Record<string, unknown>>).find((m) => m.id === "a-oauth-sig");
+    assert.equal(mcpOne?.signature, "签名一号\nAlice");
+    assert.equal(mcpOne?.signatureEnabled, true);
+    assert.equal(mcpOauth?.signature, "Gmail Signature");
+
+    const delOauth = await call(app, {
+      method: "DELETE",
+      path: "/api/account/mailboxes/a-oauth-sig",
+      headers: sessionA,
+    });
+    assert.equal(delOauth.status, 200);
+    const checkDb = new Database(process.env.NX_INBOX_AUTH_PATH!);
+    const leftoverSig = checkDb.prepare("SELECT * FROM mailbox_signatures WHERE connection_id='a-oauth-sig'").get();
+    checkDb.close();
+    assert.equal(leftoverSig, undefined);
+
+    // 5. GET /api/mail/mailboxes exposes signatures to owner and shared members, leaving unconfigured unchanged
+    const mailBoxesA = await call(app, { path: "/api/mail/mailboxes", headers: sessionA });
+    assert.equal(mailBoxesA.status, 200);
+    const boxOneA = (mailBoxesA.body.mailboxes as Array<Record<string, unknown>>).find((m) => m.id === USER_MAILBOX_ID);
+    const boxThreeA = (mailBoxesA.body.mailboxes as Array<Record<string, unknown>>).find((m) => m.id === INVALID_SENDER_MAILBOX_ID);
+    assert.equal(boxOneA?.signature, "签名一号\nAlice");
+    assert.equal(boxOneA?.signatureEnabled, true);
+    assert.equal("signature" in (boxThreeA ?? {}), false);
+    assert.equal("signatureEnabled" in (boxThreeA ?? {}), false);
+
+    await call(app, {
+      method: "POST",
+      path: "/api/account/grants",
+      headers: sessionA,
+      body: { userId: "user-b", mailboxId: "a-one", level: "draft" },
+    });
+    const mailBoxesB = await call(app, { path: "/api/mail/mailboxes", headers: sessionB });
+    const sharedOneB = (mailBoxesB.body.mailboxes as Array<Record<string, unknown>>).find((m) => m.id === USER_MAILBOX_ID);
+    assert.equal(sharedOneB?.signature, "签名一号\nAlice");
+    assert.equal(sharedOneB?.signatureEnabled, true);
+    assert.equal(
+      (
+        await call(app, {
+          method: "POST",
+          path: "/api/account/mailboxes/a-one/signature",
+          headers: sessionB,
+          body: { signature: "共享成员不能修改" },
+        })
+      ).status,
+      404,
+    );
+
+    // 6. MCP prepare_draft schema & validation
+    const listedTools = await mcp(app, "personal-a", "tools/list", {});
+    const prepareTool = (listedTools.body.result.tools as Array<{ name: string; inputSchema: { properties: Record<string, { type?: string }> } }>)
+      .find((t) => t.name === "prepare_draft");
+    assert.equal(prepareTool?.inputSchema.properties.includeSignature?.type, "boolean");
+
+    const badInclude = await mcp(app, "personal-a", "tools/call", {
+      name: "prepare_draft",
+      arguments: {
+        mailboxId: USER_MAILBOX_ID,
+        to: ["alice@example.invalid"],
+        subject: "无效参数",
+        text: "正文",
+        includeSignature: "no",
+        idempotency_key: "sig-bad-include",
+      },
+    });
+    assert.match(badInclude.body.error.message, /invalid_request/);
+
+    // 7. MCP prepare_draft uses a-one signature, REST POST /api/mail/drafts uses a-two signature
+    const mcpDraftOne = await mcp(app, "personal-a", "tools/call", {
+      name: "prepare_draft",
+      arguments: {
+        mailboxId: "a-one",
+        to: ["alice@example.invalid"],
+        subject: "一号邮箱草稿",
+        text: "请查收一号邮件。",
+        idempotency_key: "sig-mcp-one",
+      },
+    });
+    assert.equal(mcpDraftOne.status, 200, JSON.stringify(mcpDraftOne.body));
+    const mcpDraftOneDetail = await call(app, {
+      path: `/api/mail/drafts/${mcpDraftOne.body.result.structuredContent.draftId}`,
+      headers: sessionA,
+    });
+    assert.equal(mcpDraftOneDetail.body.draft.text, "请查收一号邮件。\n\n-- \n签名一号\nAlice");
+
+    const restDraftTwo = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionA,
+      body: {
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        to: ["bob@example.invalid"],
+        subject: "二号邮箱草稿",
+        text: "请查收二号邮件。",
+        idempotency_key: "sig-rest-two",
+      },
+    });
+    assert.equal(restDraftTwo.status, 201);
+    const restDraftTwoDetail = await call(app, {
+      path: `/api/mail/drafts/${restDraftTwo.body.draftId}`,
+      headers: sessionA,
+    });
+    assert.equal(restDraftTwoDetail.body.draft.text, "请查收二号邮件。\n\n-- \n签名二号\nWork");
+
+    // 8. Reply places signature at end of THIS reply above ----- 原邮件 -----
+    const replyText = "已收到，本周五前完成。\n\n----- 原邮件 -----\n发件人: client@example.invalid\n请尽快回复。";
+    const expectedReplyText =
+      "已收到，本周五前完成。\n\n-- \n签名二号\nWork\n\n----- 原邮件 -----\n发件人: client@example.invalid\n请尽快回复。";
+    const replyDraft = await mcp(app, "personal-a", "tools/call", {
+      name: "prepare_draft",
+      arguments: {
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        to: ["client@example.invalid"],
+        subject: "Re: 项目进度",
+        text: replyText,
+        idempotency_key: "sig-reply-quote",
+      },
+    });
+    assert.equal(replyDraft.status, 200);
+    const replyDraftId = replyDraft.body.result.structuredContent.draftId as string;
+    const replyDetail = await call(app, { path: `/api/mail/drafts/${replyDraftId}`, headers: sessionA });
+    assert.equal(replyDetail.body.draft.text, expectedReplyText);
+
+    // 9. includeSignature: false omits signature
+    const noSigMcp = await mcp(app, "personal-a", "tools/call", {
+      name: "prepare_draft",
+      arguments: {
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        to: ["bob@example.invalid"],
+        subject: "跳过签名",
+        text: "无签名正文。",
+        includeSignature: false,
+        idempotency_key: "sig-omit-mcp",
+      },
+    });
+    const noSigMcpDetail = await call(app, {
+      path: `/api/mail/drafts/${noSigMcp.body.result.structuredContent.draftId}`,
+      headers: sessionA,
+    });
+    assert.equal(noSigMcpDetail.body.draft.text, "无签名正文。");
+
+    const noSigRest = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionA,
+      body: {
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        to: ["bob@example.invalid"],
+        subject: "REST跳过签名",
+        text: "REST无签名。",
+        includeSignature: false,
+        idempotency_key: "sig-omit-rest",
+      },
+    });
+    const noSigRestDetail = await call(app, {
+      path: `/api/mail/drafts/${noSigRest.body.draftId}`,
+      headers: sessionA,
+    });
+    assert.equal(noSigRestDetail.body.draft.text, "REST无签名。");
+
+    // 10. Disabling signature preserves text and omits from newly prepared drafts
+    const disableTwo = await call(app, {
+      method: "POST",
+      path: "/api/account/mailboxes/a-two/signature",
+      headers: sessionA,
+      body: { enabled: false },
+    });
+    assert.equal(disableTwo.status, 200);
+    assert.deepEqual(disableTwo.body, {
+      ok: true,
+      connectionId: "a-two",
+      signature: "--\n签名二号\nWork",
+      signatureEnabled: false,
+    });
+    const disabledDraft = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionA,
+      body: {
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        to: ["bob@example.invalid"],
+        subject: "停用签名后起草",
+        text: "签名停用时不应附加。",
+        idempotency_key: "sig-disabled-draft",
+      },
+    });
+    const disabledDetail = await call(app, {
+      path: `/api/mail/drafts/${disabledDraft.body.draftId}`,
+      headers: sessionA,
+    });
+    assert.equal(disabledDetail.body.draft.text, "签名停用时不应附加。");
+
+    const explicitOnDraft = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionA,
+      body: {
+        mailboxId: REAL_SEND_MAILBOX_ID,
+        to: ["bob@example.invalid"],
+        subject: "停用签名后单封开启",
+        text: "本次手动附加签名。",
+        includeSignature: true,
+        idempotency_key: "sig-disabled-override-on",
+      },
+    });
+    const explicitOnDetail = await call(app, {
+      path: `/api/mail/drafts/${explicitOnDraft.body.draftId}`,
+      headers: sessionA,
+    });
+    assert.equal(explicitOnDetail.body.draft.text, "本次手动附加签名。\n\n-- \n签名二号\nWork");
+
+    // 11. Confirmed send transmits exact snapshot text with signature above quote
+    const smtpBefore = smtpCalls(SMTP_A);
+    const sent = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${replyDraftId}/send`,
+      headers: sessionA,
+      body: { confirmed: true },
+    });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(sent.body.sent, true);
+    assert.equal(smtpCalls(SMTP_A), smtpBefore + 1);
+    assert.equal(smtpMailLog.at(-1)?.mail.text, expectedReplyText);
+  } finally {
+    delete process.env.NX_INBOX_SEND_DRY_RUN;
+    const cleanupDb = new Database(process.env.NX_INBOX_AUTH_PATH!);
+    cleanupDb.prepare("DELETE FROM mailbox_signatures WHERE connection_id IN ('a-one', 'a-two', 'a-oauth-sig')").run();
+    cleanupDb.prepare("DELETE FROM mailbox_grants WHERE user_id='user-b' AND mailbox_id='a-one'").run();
+    cleanupDb.prepare("DELETE FROM user_oauth_connections WHERE id='a-oauth-sig'").run();
+    cleanupDb.close();
+    app.close();
+  }
+});
+
+test("downloadAttachment blocks infected attachments on REST (403) and MCP with audit, while allowing clean files", async () => {
+  const prevHost = process.env.CLAMAV_HOST;
+  const prevPort = process.env.CLAMAV_PORT;
+  const clamServer = createTcpServer((socket) => {
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk) => {
+      chunks.push(chunk);
+      const buf = Buffer.concat(chunks);
+      const marker = buf.indexOf("zINSTREAM\0");
+      if (marker < 0) return;
+      let offset = marker + "zINSTREAM\0".length;
+      const bodyChunks: Buffer[] = [];
+      let sawEnd = false;
+      while (offset + 4 <= buf.length) {
+        const size = buf.readUInt32BE(offset);
+        offset += 4;
+        if (size === 0) {
+          sawEnd = true;
+          break;
+        }
+        if (offset + size > buf.length) return;
+        bodyChunks.push(buf.subarray(offset, offset + size));
+        offset += size;
+      }
+      if (!sawEnd) return;
+      const content = Buffer.concat(bodyChunks).toString("utf8");
+      const verdict = content.includes("EICAR")
+        ? "stream: Eicar-Test-Signature FOUND\0"
+        : "stream: OK\0";
+      socket.end(verdict);
+    });
+  });
+  await new Promise<void>((resolve) => clamServer.listen(0, "127.0.0.1", resolve));
+  const clamPort = (clamServer.address() as { port: number }).port;
+  process.env.CLAMAV_HOST = "127.0.0.1";
+  process.env.CLAMAV_PORT = String(clamPort);
+
+  const provider: Provider = {
+    kind: "imap",
+    matchesMailbox: (id) => id === "scan-dl-box",
+    async listMailboxes() {
+      return [];
+    },
+    async search() {
+      return [];
+    },
+    async read() {
+      return null;
+    },
+    async organize() {},
+    async downloadAttachment(_msgId, _boxId, index) {
+      if (index === 0) {
+        return {
+          name: "virus.exe",
+          contentType: "application/octet-stream",
+          size: 10,
+          content: Buffer.from("EICAR-TEST", "utf8"),
+        };
+      }
+      if (index === 1) {
+        return {
+          name: "safe.txt",
+          contentType: "text/plain",
+          size: 4,
+          content: Buffer.from("safe", "utf8"),
+        };
+      }
+      return null;
+    },
+  };
+  const app = await startApp({ providers: new ProviderRegistry([], false, false, [provider]) });
+  try {
+    const restBlocked = await call(app, {
+      path: "/api/mail/messages/msg-scan/attachments/0?mailboxId=scan-dl-box",
+      headers: readerAuth,
+    });
+    assert.equal(restBlocked.status, 403);
+    assert.equal(restBlocked.body.ok, false);
+    assert.equal(restBlocked.body.error, "infected_attachment");
+    assert.equal(restBlocked.body.message, "附件未通过病毒扫描，已阻止下载");
+
+    const mcpBlocked = await mcp(app, "reader-secret-token", "tools/call", {
+      name: "download_attachment",
+      arguments: { messageId: "msg-scan", mailboxId: "scan-dl-box", index: 0 },
+    });
+    assert.equal(mcpBlocked.status, 200);
+    assert.match(String(mcpBlocked.body.error?.message ?? ""), /^infected_attachment:/);
+
+    const addr = app.address();
+    if (!addr || typeof addr === "string") throw new Error("server not listening");
+    const restClean = await fetch(
+      `http://127.0.0.1:${addr.port}/api/mail/messages/msg-scan/attachments/1?mailboxId=scan-dl-box`,
+      { headers: readerAuth },
+    );
+    assert.equal(restClean.status, 200);
+    assert.equal(await restClean.text(), "safe");
+
+    const mcpClean = await mcp(app, "reader-secret-token", "tools/call", {
+      name: "download_attachment",
+      arguments: { messageId: "msg-scan", mailboxId: "scan-dl-box", index: 1 },
+    });
+    assert.equal(mcpClean.status, 200);
+    assert.equal(mcpClean.body.result.structuredContent.name, "safe.txt");
+
+    const audit = new Database(process.env.NX_INBOX_AUDIT_PATH!);
+    const rows = audit
+      .prepare(
+        "SELECT json_extract(metadata, '$.outcome') AS outcome, json_extract(metadata, '$.reason') AS reason FROM audit WHERE action='message_read' AND tool='download_attachment' AND json_extract(metadata, '$.messageId')='msg-scan' ORDER BY id",
+      )
+      .all() as Array<{ outcome: string; reason: string | null }>;
+    audit.close();
+    assert.deepEqual(rows, [
+      { outcome: "failed", reason: "infected" },
+      { outcome: "failed", reason: "infected" },
+      { outcome: "ok", reason: null },
+      { outcome: "ok", reason: null },
+    ]);
+  } finally {
+    if (prevHost === undefined) delete process.env.CLAMAV_HOST;
+    else process.env.CLAMAV_HOST = prevHost;
+    if (prevPort === undefined) delete process.env.CLAMAV_PORT;
+    else process.env.CLAMAV_PORT = prevPort;
+    app.close();
+    clamServer.close();
+  }
+});
+
+test("GET /api/mail/drafts/:id exposes canConfirm, MCP initialize reports 0.9.1, and draft_prepared preserves replyToMessageId in audit", async () => {
+  const app = await startApp();
+  const db = new Database(process.env.NX_INBOX_AUTH_PATH!);
+  try {
+    const init = await mcp(app, "personal-a", "initialize", {});
+    assert.equal(init.status, 200);
+    assert.deepEqual(init.body.result.serverInfo, { name: "nx-inbox", version: "0.9.1" });
+
+    const drafted = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionA,
+      body: prepareBody(REAL_SEND_MAILBOX_ID, { idempotency_key: "can-confirm-1" }),
+    });
+    assert.equal(drafted.status, 201);
+    const draftId = String(drafted.body.draftId);
+
+    const ownerView = await call(app, { path: `/api/mail/drafts/${draftId}`, headers: sessionA });
+    assert.equal(ownerView.status, 200);
+    assert.equal(ownerView.body.canConfirm, true);
+
+    db.prepare("INSERT OR REPLACE INTO mailbox_grants (user_id, mailbox_id, level) VALUES ('user-b', 'a-two', 'draft')").run();
+    const draftGranteeView = await call(app, { path: `/api/mail/drafts/${draftId}`, headers: sessionB });
+    assert.equal(draftGranteeView.status, 403);
+
+    const bDraft = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionB,
+      body: prepareBody(REAL_SEND_MAILBOX_ID, { idempotency_key: "can-confirm-2" }),
+    });
+    assert.equal(bDraft.status, 201);
+    const bDraftDetail = await call(app, { path: `/api/mail/drafts/${bDraft.body.draftId}`, headers: sessionB });
+    assert.equal(bDraftDetail.status, 200);
+    assert.equal(bDraftDetail.body.canConfirm, false);
+
+    db.prepare("INSERT OR REPLACE INTO mailbox_grants (user_id, mailbox_id, level) VALUES ('user-b', 'a-two', 'confirm')").run();
+    const confirmGranteeView = await call(app, { path: `/api/mail/drafts/${draftId}`, headers: sessionB });
+    assert.equal(confirmGranteeView.status, 200);
+    assert.equal(confirmGranteeView.body.canConfirm, true);
+
+    const origRead = ImapSmtpProvider.prototype.read;
+    ImapSmtpProvider.prototype.read = async (messageId, mailboxId) => ({
+      id: messageId,
+      mailboxId: mailboxId ?? REAL_SEND_MAILBOX_ID,
+      subject: "原主题",
+      from: "sender@example.test",
+      to: ["a@example.test"],
+      receivedAt: "2026-12-01T00:00:00.000Z",
+      labels: ["INBOX"],
+      text: "原正文",
+      messageIdHeader: "<orig-audit-1@example.test>",
+    });
+    try {
+      const replyDraft = await call(app, {
+        method: "POST",
+        path: "/api/mail/drafts",
+        headers: sessionA,
+        body: prepareBody(REAL_SEND_MAILBOX_ID, {
+          idempotency_key: "audit-reply-meta-1",
+          replyToMessageId: "a-two-msg-audit-1",
+        }),
+      });
+      assert.equal(replyDraft.status, 201);
+      const audit = new Database(process.env.NX_INBOX_AUDIT_PATH!);
+      const row = audit
+        .prepare(
+          "SELECT json_extract(metadata, '$.replyToMessageId') AS replyToMessageId FROM audit WHERE action='draft_prepared' AND json_extract(metadata, '$.draftId')=?",
+        )
+        .get(replyDraft.body.draftId) as { replyToMessageId: string | null } | undefined;
+      audit.close();
+      assert.equal(row?.replyToMessageId, "a-two-msg-audit-1");
+    } finally {
+      ImapSmtpProvider.prototype.read = origRead;
+    }
+  } finally {
+    db.prepare("DELETE FROM mailbox_grants WHERE user_id='user-b' AND mailbox_id='a-two'").run();
+    db.close();
+    app.close();
+  }
+});
+
+test("static NX_INBOX_API_TOKEN stays scoped to its own actor in GET /api/audit and cannot read user audit logs", async () => {
+  const app = await startApp();
+  try {
+    const drafted = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionA,
+      body: prepareBody(REAL_SEND_MAILBOX_ID, { idempotency_key: "static-audit-scope-1" }),
+    });
+    assert.equal(drafted.status, 201);
+
+    const staticAudit = await call(app, {
+      path: "/api/audit",
+      headers: readerAuth,
+    });
+    assert.equal(staticAudit.status, 200);
+    assert.ok(Array.isArray(staticAudit.body.records));
+    assert.equal(
+      staticAudit.body.records.some((r: { actor: string }) => r.actor === "user-a" || r.actor === "user-b"),
+      false,
+      "static bearer token must not see user-a or user-b audit records",
+    );
+
+    const staticCrossOperator = await call(app, {
+      path: "/api/audit?operator=user-a",
+      headers: readerAuth,
+    });
+    assert.equal(staticCrossOperator.status, 200);
+    assert.deepEqual(staticCrossOperator.body.records, []);
+  } finally {
+    app.close();
   }
 });

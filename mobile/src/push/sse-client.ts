@@ -217,6 +217,7 @@ export class MobileSseClient {
   private staleTimer: ReturnType<typeof setTimeout> | null = null;
   private appStateSub: AppStateSubscriptionLike | null = null;
   private connectEpoch = 0;
+  private lastEventId: string | null = null;
 
   constructor(options: MobileSseClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
@@ -388,6 +389,9 @@ export class MobileSseClient {
     const parser = createSseFrameParser(
       (frame) => {
         if (this.connectEpoch !== epoch) return;
+        if (frame.id) {
+          this.lastEventId = frame.id;
+        }
         this.onEvent(frame);
       },
       () => {
@@ -489,6 +493,9 @@ export class MobileSseClient {
     xhr.setRequestHeader("Accept", "text/event-stream");
     xhr.setRequestHeader("Cache-Control", "no-cache");
     xhr.setRequestHeader("X-Nx-Session", token);
+    if (this.lastEventId) {
+      xhr.setRequestHeader("Last-Event-ID", this.lastEventId);
+    }
     xhr.send();
   }
 }

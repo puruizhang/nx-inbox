@@ -37,6 +37,7 @@ let requestSeq = 0;
 const STATUS_LABELS: Record<string, string> = {
   prepared: "待确认",
   sending: "提交中",
+  send_unknown: "结果未知",
   sent: "已发送",
   rejected: "已拒绝",
   expired: "已过期",

@@ -22,6 +22,8 @@ delete process.env.MS_REDIRECT_URI;
 const { createApp } = await import("./server.js");
 const accounts = await import("./accounts.js");
 const graphModule = await import("./graph-provider.js");
+const { MailCache } = await import("./mail-cache.js");
+const { ProviderRegistry } = await import("./providers.js");
 await accounts.initializeAccounts();
 
 const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
@@ -65,8 +67,12 @@ const issuedRefreshTokens: string[] = [];
 const tokenRequests: Array<Record<string, string>> = [];
 const requestPaths: string[] = [];
 const sendMailBodies: Array<Record<string, unknown>> = [];
+const replyDraftPatches: Array<Record<string, unknown>> = [];
+const replyDraftAttachments: Array<Record<string, unknown>> = [];
+const deletedDraftIds: string[] = [];
 let tokenCounter = 0;
 let failSendMail = false;
+let failReplyPatch = false;
 let failMoves = false;
 
 function fakeJson(res: ServerResponse, status: number, body: unknown): void {
@@ -169,11 +175,18 @@ const fakeEndpoints = createServer((req, res) => {
       });
       return;
     }
+    if (req.method === "GET" && pathname === "/graph/me/mailFolders/folderA") {
+      fakeJson(res, 200, { id: "folderA", displayName: "Inbox" });
+      return;
+    }
     if (req.method === "GET" && pathname === "/graph/me/mailFolders/folderB") {
       fakeJson(res, 200, { id: "folderB", displayName: "Archive" });
       return;
     }
-    if (req.method === "GET" && pathname === "/graph/me/mailFolders/inbox/messages") {
+    if (
+      req.method === "GET" &&
+      (pathname === "/graph/me/mailFolders/inbox/messages" || pathname === "/graph/me/mailFolders/folderA/messages")
+    ) {
       fakeJson(res, 200, { value: inboxMessages });
       return;
     }
@@ -200,6 +213,10 @@ const fakeEndpoints = createServer((req, res) => {
         receivedDateTime: "2026-11-30T08:00:00Z",
         isRead: false,
         conversationId: "conv-finance",
+        internetMessageId: "<graph-msg-1@tenant.example>",
+        internetMessageHeaders: [
+          { name: "References", value: "<graph-root-0@tenant.example>" },
+        ],
         body: { contentType: "text", content: "这是季度财务报告的正文内容。" },
         attachments: [
           {
@@ -286,6 +303,38 @@ const fakeEndpoints = createServer((req, res) => {
       }
       sendMailBodies.push(JSON.parse(raw) as Record<string, unknown>);
       res.writeHead(202).end();
+      return;
+    }
+    if (req.method === "POST" && pathname === "/graph/me/messages/graph-msg-1/createReply") {
+      await readBody(req);
+      fakeJson(res, 201, { id: "graph-reply-draft-1", conversationId: "conv-finance" });
+      return;
+    }
+    if (req.method === "PATCH" && pathname === "/graph/me/messages/graph-reply-draft-1") {
+      const raw = await readBody(req);
+      if (failReplyPatch) {
+        failReplyPatch = false;
+        fakeJson(res, 500, { error: "fake_patch_failed" });
+        return;
+      }
+      replyDraftPatches.push(JSON.parse(raw) as Record<string, unknown>);
+      fakeJson(res, 200, { id: "graph-reply-draft-1" });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/graph/me/messages/graph-reply-draft-1/attachments") {
+      const raw = await readBody(req);
+      replyDraftAttachments.push(JSON.parse(raw) as Record<string, unknown>);
+      fakeJson(res, 201, { id: "reply-att-1" });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/graph/me/messages/graph-reply-draft-1/send") {
+      await readBody(req);
+      res.writeHead(202).end();
+      return;
+    }
+    if (req.method === "DELETE" && pathname === "/graph/me/messages/graph-reply-draft-1") {
+      deletedDraftIds.push("graph-reply-draft-1");
+      res.writeHead(204).end();
       return;
     }
     if (req.method === "PATCH" && pathname === "/graph/me/messages/graph-msg-1") {
@@ -959,7 +1008,702 @@ test("graph body search, html read, attachment download and thread stay within t
   });
   assert.equal(removed.status, 400);
   assert.equal(removed.body.error, "invalid_action");
+
+  process.env.NX_INBOX_SEND_DRY_RUN = "false";
+  try {
+    const bogus = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionA,
+      body: {
+        mailboxId: graphInboxId,
+        to: ["finance@tenant.example"],
+        subject: "Re: 季度财务报告",
+        text: "无效原邮件",
+        replyToMessageId: "bogus-id-xyz",
+        idempotency_key: "graph-reply-bogus",
+      },
+    });
+    assert.equal(bogus.status, 404);
+    assert.equal(bogus.body.error, "not_found");
+
+    const replyDraft = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sessionA,
+      body: {
+        mailboxId: graphInboxId,
+        to: ["finance@tenant.example"],
+        cc: ["audit@tenant.example"],
+        subject: "Re: 季度财务报告",
+        text: "在原线程内回复。",
+        replyToMessageId: messageId,
+        attachments: [
+          {
+            name: "note.txt",
+            contentType: "text/plain",
+            contentBase64: Buffer.from("reply attachment").toString("base64"),
+          },
+        ],
+        idempotency_key: "graph-reply-threaded-1",
+      },
+    });
+    assert.equal(replyDraft.status, 201, JSON.stringify(replyDraft.body));
+    assert.equal(replyDraft.body.replyToMessageId, messageId);
+    assert.equal(replyDraft.body.inReplyTo, "<graph-msg-1@tenant.example>");
+    assert.deepEqual(replyDraft.body.references, [
+      "<graph-root-0@tenant.example>",
+      "<graph-msg-1@tenant.example>",
+    ]);
+
+    const sendMailBefore = sendMailBodies.length;
+    failReplyPatch = true;
+    const failedReply = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${replyDraft.body.draftId}/send`,
+      headers: sessionA,
+      body: { confirmed: true },
+    });
+    assert.equal(failedReply.status, 400);
+    assert.equal(failedReply.body.error, "send_failed");
+    assert.equal(deletedDraftIds.includes("graph-reply-draft-1"), true);
+
+    const sentReply = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${replyDraft.body.draftId}/send`,
+      headers: sessionA,
+      body: { confirmed: true },
+    });
+    assert.equal(sentReply.status, 200, JSON.stringify(sentReply.body));
+    assert.equal(sentReply.body.sent, true);
+    assert.equal(sendMailBodies.length, sendMailBefore);
+    assert.equal(requestPaths.includes("POST /graph/me/messages/graph-msg-1/createReply"), true);
+    assert.equal(requestPaths.includes("POST /graph/me/messages/graph-reply-draft-1/send"), true);
+    const patched = replyDraftPatches.at(-1)!;
+    assert.equal(patched.subject, "Re: 季度财务报告");
+    assert.deepEqual(patched.toRecipients, [{ emailAddress: { address: "finance@tenant.example" } }]);
+    assert.deepEqual(patched.ccRecipients, [{ emailAddress: { address: "audit@tenant.example" } }]);
+    assert.equal(replyDraftAttachments.at(-1)?.name, "note.txt");
+  } finally {
+    delete process.env.NX_INBOX_SEND_DRY_RUN;
+  }
   closeApp(app);
+});
+
+test("GraphProvider coalesces concurrent token refreshes, spares transient 5xx/429, and OAuthStateStore persists across SQLite reopen", async () => {
+  let tokenHits = 0;
+  let tokenStatus = 200;
+  const authLost: string[] = [];
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname === "/auth/token") {
+      tokenHits += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (tokenStatus !== 200) {
+        res.writeHead(tokenStatus, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "server_error" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ access_token: `graph-access-${tokenHits}`, expires_in: 3600 }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ value: [{ id: "inbox", displayName: "Inbox" }] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const localPort = (server.address() as { port: number }).port;
+  const stateDir = mkdtempSync(join(tmpdir(), "nx-oauth-state-"));
+  const stateDbPath = join(stateDir, "oauth.sqlite");
+  let db1: import("better-sqlite3").Database | null = null;
+  let db2: import("better-sqlite3").Database | null = null;
+  try {
+    const concurrent = new graphModule.GraphProvider({
+      connectionId: "graph-coalesce",
+      address: "owner@tenant.example",
+      refreshToken: "grt-1",
+      clientId: "cid",
+      clientSecret: "csec",
+      endpoints: {
+        authorizeBase: `http://127.0.0.1:${localPort}/auth`,
+        graphBase: `http://127.0.0.1:${localPort}/graph`,
+      },
+      onAuthorizationLost: (msg) => authLost.push(msg),
+    });
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, idx) =>
+        (idx % 2 === 0
+          ? concurrent
+          : new graphModule.GraphProvider({
+              connectionId: "graph-coalesce",
+              address: "owner@tenant.example",
+              refreshToken: "grt-1",
+              clientId: "cid",
+              clientSecret: "csec",
+              endpoints: {
+                authorizeBase: `http://127.0.0.1:${localPort}/auth`,
+                graphBase: `http://127.0.0.1:${localPort}/graph`,
+              },
+              onAuthorizationLost: (msg) => authLost.push(msg),
+            })
+        ).listMailboxes(),
+      ),
+    );
+    assert.equal(results.length, 12);
+    assert.equal(tokenHits, 1);
+
+    tokenStatus = 503;
+    const transient = new graphModule.GraphProvider({
+      connectionId: "graph-503",
+      address: "owner@tenant.example",
+      refreshToken: "grt-2",
+      clientId: "cid",
+      clientSecret: "csec",
+      endpoints: {
+        authorizeBase: `http://127.0.0.1:${localPort}/auth`,
+        graphBase: `http://127.0.0.1:${localPort}/graph`,
+      },
+      onAuthorizationLost: (msg) => authLost.push(msg),
+    });
+    await assert.rejects(() => transient.listMailboxes());
+    assert.equal(authLost.length, 0);
+
+    tokenStatus = 400;
+    await assert.rejects(() => transient.listMailboxes());
+    assert.equal(authLost.length, 1);
+
+    db1 = new Database(stateDbPath);
+    const store1 = new graphModule.OAuthStateStore(60_000, () => 1_700_000_000_000, db1!);
+    const state = store1.issue("user-a", { provider: "google", tenant: "google", client: "mobile", codeChallenge: "abc" });
+    db1!.close();
+    db1 = null;
+
+    db2 = new Database(stateDbPath);
+    const store2 = new graphModule.OAuthStateStore(60_000, () => 1_700_000_010_000, db2!);
+    const peeked = store2.peek(state);
+    assert.equal(peeked?.userId, "user-a");
+    assert.equal(peeked?.codeChallenge, "abc");
+    const taken = store2.takeByState(state);
+    assert.equal(taken?.userId, "user-a");
+    assert.equal(store2.takeByState(state), null);
+  } finally {
+    db1?.close();
+    db2?.close();
+    rmSync(stateDir, { recursive: true, force: true });
+    server.close();
+  }
+});
+
+test("GraphProvider handles recipient display names, preserves attachments with icalendar, retries 401 once, cleans up 4xx reply sends, maps starred/thread order, handles 404/missing contentBytes, reports too_large ClamAV scans, and avoids MailCache Inbox duplication", async () => {
+  let tokenCounterLocal = 0;
+  let force401Once = false;
+  const force401PathsOnce = new Set<string>();
+  let force401Always = false;
+  let replySendStatus = 202;
+  const authLostMessages: string[] = [];
+  const tokenCalls: string[] = [];
+  const graphCalls: Array<{ method: string; path: string; search: string; auth: string; body?: unknown }> = [];
+
+  const server = createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const rawBody = await readBody(req);
+      if (url.pathname === "/auth/token") {
+        tokenCalls.push(rawBody);
+        tokenCounterLocal += 1;
+        fakeJson(res, 200, {
+          access_token: `fresh-at-${tokenCounterLocal}`,
+          expires_in: 3600,
+        });
+        return;
+      }
+
+      const authHeader = req.headers.authorization ?? "";
+      const parsedBody = rawBody ? (JSON.parse(rawBody) as unknown) : undefined;
+      graphCalls.push({
+        method: req.method ?? "GET",
+        path: url.pathname,
+        search: url.search,
+        auth: authHeader,
+        body: parsedBody,
+      });
+
+      if (force401Always) {
+        fakeJson(res, 401, { error: "invalid_token" });
+        return;
+      }
+      if (force401Once) {
+        force401Once = false;
+        fakeJson(res, 401, { error: "expired_token" });
+        return;
+      }
+      const pathKey = `${req.method} ${url.pathname}`;
+      if (force401PathsOnce.delete(pathKey)) {
+        fakeJson(res, 401, { error: "expired_token" });
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/graph/me/mailFolders") {
+        fakeJson(res, 200, {
+          value: [
+            { id: "real-inbox-id", displayName: "Inbox" },
+            { id: "real-archive-id", displayName: "Archive" },
+          ],
+        });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/graph/me/mailFolders/real-inbox-id") {
+        fakeJson(res, 200, { id: "real-inbox-id", displayName: "Inbox" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/graph/me/mailFolders/real-archive-id") {
+        fakeJson(res, 200, { id: "real-archive-id", displayName: "Archive" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/graph/me/mailFolders/real-inbox-id/messages") {
+        fakeJson(res, 200, {
+          value: [
+            {
+              id: "g-1",
+              subject: "Flagged msg",
+              from: { emailAddress: { address: "a@example.test" } },
+              receivedDateTime: "2026-12-01T10:00:00Z",
+              isRead: false,
+              flag: { flagStatus: "flagged" },
+              conversationId: "conv-1",
+            },
+            {
+              id: "g-2",
+              subject: "Unflagged msg",
+              from: { emailAddress: { address: "b@example.test" } },
+              receivedDateTime: "2026-12-01T09:00:00Z",
+              isRead: true,
+              flag: { flagStatus: "notFlagged" },
+            },
+          ],
+        });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/graph/me/mailFolders/real-archive-id/messages") {
+        fakeJson(res, 200, {
+          value: [
+            {
+              id: "g-arch-1",
+              subject: "Archived msg",
+              from: { emailAddress: { address: "arch@example.test" } },
+              receivedDateTime: "2026-12-01T08:00:00Z",
+              isRead: true,
+            },
+          ],
+        });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/graph/me/messages/g-missing") {
+        fakeJson(res, 404, { error: "ErrorItemNotFound" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/graph/me/messages/g-item-att") {
+        fakeJson(res, 200, {
+          id: "g-item-att",
+          subject: "Item attachment & big file",
+          from: { emailAddress: { address: "a@example.test" } },
+          toRecipients: [{ emailAddress: { address: "owner@tenant.example" } }],
+          receivedDateTime: "2026-12-01T10:00:00Z",
+          isRead: true,
+          conversationId: "conv-sort",
+          flag: { flagStatus: "flagged" },
+          body: { contentType: "text", content: "Body" },
+          attachments: [
+            { id: "att-ref", name: "linked.msg", contentType: "message/rfc822", size: 512 },
+            { id: "att-huge", name: "video.mp4", contentType: "video/mp4", size: 5_000_000 },
+          ],
+        });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/graph/me/messages/g-item-att/attachments/att-ref") {
+        fakeJson(res, 200, {
+          "@odata.type": "#microsoft.graph.itemAttachment",
+          id: "att-ref",
+          name: "linked.msg",
+          contentType: "message/rfc822",
+          size: 512,
+        });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/graph/me/messages") {
+        // Return thread items out of chronological order to verify ascending sort
+        fakeJson(res, 200, {
+          value: [
+            {
+              id: "g-t2",
+              subject: "Re: Thread",
+              from: { emailAddress: { address: "b@example.test" } },
+              receivedDateTime: "2026-12-01T12:00:00Z",
+              isRead: true,
+              flag: { flagStatus: "notFlagged" },
+              parentFolderId: "real-inbox-id",
+              conversationId: "conv-sort",
+            },
+            {
+              id: "g-t1",
+              subject: "Thread",
+              from: { emailAddress: { address: "a@example.test" } },
+              receivedDateTime: "2026-12-01T08:00:00Z",
+              isRead: false,
+              flag: { flagStatus: "flagged" },
+              parentFolderId: "real-inbox-id",
+              conversationId: "conv-sort",
+            },
+          ],
+        });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/graph/me/sendMail") {
+        res.writeHead(202).end();
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/graph/me/messages/g-1/createReply") {
+        fakeJson(res, 201, { id: "reply-draft-99" });
+        return;
+      }
+      if (req.method === "PATCH" && url.pathname === "/graph/me/messages/reply-draft-99") {
+        fakeJson(res, 200, { id: "reply-draft-99" });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/graph/me/messages/reply-draft-99/attachments") {
+        fakeJson(res, 201, { id: "att-added" });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/graph/me/messages/reply-draft-99/send") {
+        if (replySendStatus !== 202) {
+          fakeJson(res, replySendStatus, { error: "ErrorInvalidRecipients" });
+          return;
+        }
+        res.writeHead(202).end();
+        return;
+      }
+      if (req.method === "DELETE" && url.pathname === "/graph/me/messages/reply-draft-99") {
+        res.writeHead(204).end();
+        return;
+      }
+      if (req.method === "PATCH" && url.pathname === "/graph/me/messages/g-1") {
+        fakeJson(res, 200, { id: "g-1" });
+        return;
+      }
+      fakeJson(res, 404, { error: "not_found" });
+    })().catch(() => fakeJson(res, 500, { error: "boom" }));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const localPort = (server.address() as { port: number }).port;
+  const provider = new graphModule.GraphProvider({
+    connectionId: "gp-unit",
+    address: "owner@tenant.example",
+    refreshToken: "rt-unit",
+    clientId: "cid",
+    clientSecret: "csec",
+    endpoints: {
+      authorizeBase: `http://127.0.0.1:${localPort}/auth`,
+      graphBase: `http://127.0.0.1:${localPort}/graph`,
+    },
+    onAuthorizationLost: (msg) => authLostMessages.push(msg),
+  });
+
+  try {
+    // 1. defaultMailboxId removed + MailCache deduplication & no Archive leakage into All Mail
+    assert.equal((provider as { defaultMailboxId?: () => string }).defaultMailboxId, undefined);
+    const cache = await MailCache.open(":memory:");
+    const registry = new ProviderRegistry([], false, false, [provider]);
+    try {
+      const boxes = await cache.listMailboxes("u-graph", registry);
+      const inboxBox = boxes.find((b) => b.folderRole === "inbox")!;
+      const archiveBox = boxes.find((b) => b.folderRole === "archive")!;
+      assert.ok(inboxBox && archiveBox);
+      await cache.search("u-graph", registry, { query: "", mailboxId: archiveBox.id });
+      const allMail = await cache.search("u-graph", registry, { query: "" });
+      assert.deepEqual(
+        allMail.messages.map((m) => m.id),
+        ["gp-unit-msg-Zy0x", "gp-unit-msg-Zy0y"],
+      );
+      assert.ok(allMail.messages.every((m) => m.mailboxId === inboxBox.id));
+    } finally {
+      cache.close();
+    }
+
+    // 2. search() selects flag,conversationId and maps starred + optional conversationId
+    const inboxId = `gp-unit-${Buffer.from("real-inbox-id", "utf8").toString("base64url")}`;
+    const searchRes = await provider.search("", inboxId);
+    const searchCall = graphCalls.find((c) => c.path === "/graph/me/mailFolders/real-inbox-id/messages");
+    assert.ok(searchCall?.search.includes("flag"));
+    assert.ok(searchCall?.search.includes("conversationId"));
+    assert.equal(searchRes[0].starred, true);
+    assert.equal(searchRes[0].conversationId, "conv-1");
+    assert.equal(searchRes[1].starred, false);
+    assert.equal("conversationId" in searchRes[1], false);
+
+    // 3. listThread() maps starred/conversationId and sorts ascending by receivedAt
+    const itemMsgId = `gp-unit-msg-${Buffer.from("g-item-att", "utf8").toString("base64url")}`;
+    const thread = await provider.listThread(itemMsgId, inboxId);
+    assert.deepEqual(
+      thread.map((m) => ({ id: m.id, receivedAt: m.receivedAt, starred: m.starred, conversationId: m.conversationId })),
+      [
+        {
+          id: `gp-unit-msg-${Buffer.from("g-t1", "utf8").toString("base64url")}`,
+          receivedAt: "2026-12-01T08:00:00Z",
+          starred: true,
+          conversationId: "conv-sort",
+        },
+        {
+          id: `gp-unit-msg-${Buffer.from("g-t2", "utf8").toString("base64url")}`,
+          receivedAt: "2026-12-01T12:00:00Z",
+          starred: false,
+          conversationId: "conv-sort",
+        },
+      ],
+    );
+
+    // 4. 404 returns null in read() and downloadAttachment(); missing contentBytes returns null
+    const missingId = `gp-unit-msg-${Buffer.from("g-missing", "utf8").toString("base64url")}`;
+    assert.equal(await provider.read(missingId, inboxId), null);
+    assert.equal(await provider.downloadAttachment(missingId, inboxId, 0), null);
+    assert.equal(await provider.downloadAttachment(itemMsgId, inboxId, 0), null);
+
+    // 5. ClamAV scan reports too_large for >2MB attachments and unavailable for missing bytes when enabled
+    process.env.CLAMAV_HOST = "127.0.0.1";
+    process.env.CLAMAV_PORT = "3310";
+    try {
+      const scannedRead = await provider.read(itemMsgId, inboxId);
+      assert.equal(scannedRead?.attachments?.length, 2);
+      assert.deepEqual(scannedRead?.attachments?.[0].scan, { status: "unavailable", engine: "clamav" });
+      assert.deepEqual(scannedRead?.attachments?.[1].scan, {
+        status: "unavailable",
+        engine: "clamav",
+        signature: "too_large",
+      });
+    } finally {
+      delete process.env.CLAMAV_HOST;
+      delete process.env.CLAMAV_PORT;
+    }
+
+    // 6. deliverViaGraph parses recipient names, preserves attachments alongside icalendar, and retries 401 once
+    const transport = provider.sendTransport();
+    const callsBeforeSend = graphCalls.length;
+    force401Once = true;
+    await transport({
+      from: "owner@tenant.example",
+      to: ["Alice <alice@example.invalid>", "bob@example.invalid"],
+      cc: ["Carol <carol@example.invalid>"],
+      bcc: [],
+      subject: "Meeting & file",
+      text: "See attached",
+      attachments: [
+        { filename: "agenda.pdf", contentType: "application/pdf", content: Buffer.from("pdf-bytes") },
+      ],
+      icalendar: "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nEND:VCALENDAR",
+    });
+    const sendCalls = graphCalls.slice(callsBeforeSend).filter((c) => c.path === "/graph/me/sendMail");
+    assert.equal(sendCalls.length, 2);
+    assert.equal(authLostMessages.length, 0);
+    const sentPayload = sendCalls[1].body as {
+      message: {
+        toRecipients: Array<{ emailAddress: { name?: string; address: string } }>;
+        ccRecipients: Array<{ emailAddress: { name?: string; address: string } }>;
+        attachments: Array<{ name: string }>;
+      };
+    };
+    assert.deepEqual(sentPayload.message.toRecipients, [
+      { emailAddress: { name: "Alice", address: "alice@example.invalid" } },
+      { emailAddress: { address: "bob@example.invalid" } },
+    ]);
+    assert.deepEqual(sentPayload.message.ccRecipients, [
+      { emailAddress: { name: "Carol", address: "carol@example.invalid" } },
+    ]);
+    assert.deepEqual(
+      sentPayload.message.attachments.map((a) => a.name),
+      ["agenda.pdf", "reply.ics"],
+    );
+
+    // 7. deliverReplyViaGraph parses recipient names, retries 401 per step without duplicating createReply, and cleans up on /send 4xx
+    const replyTargetId = `gp-unit-msg-${Buffer.from("g-1", "utf8").toString("base64url")}`;
+    const callsBeforeReplyRetry = graphCalls.length;
+    force401PathsOnce.add("PATCH /graph/me/messages/reply-draft-99");
+    force401PathsOnce.add("POST /graph/me/messages/reply-draft-99/send");
+    const origReplyPatch = replySendStatus;
+    replySendStatus = 202;
+    await transport({
+      from: "owner@tenant.example",
+      to: ["Alice <alice@example.invalid>"],
+      cc: [],
+      bcc: [],
+      subject: "Re: Flagged msg",
+      text: "Reply body",
+      replyToMessageId: replyTargetId,
+    });
+    const replyCalls = graphCalls.slice(callsBeforeReplyRetry);
+    assert.equal(
+      replyCalls.filter((c) => c.method === "POST" && c.path === "/graph/me/messages/g-1/createReply").length,
+      1,
+    );
+    assert.equal(
+      replyCalls.filter((c) => c.method === "PATCH" && c.path === "/graph/me/messages/reply-draft-99").length,
+      2,
+    );
+    assert.equal(
+      replyCalls.filter((c) => c.method === "POST" && c.path === "/graph/me/messages/reply-draft-99/send").length,
+      2,
+    );
+    assert.equal(authLostMessages.length, 0);
+    const replyPatchCall = replyCalls.find(
+      (c) => c.method === "PATCH" && c.path === "/graph/me/messages/reply-draft-99",
+    );
+    assert.deepEqual(
+      (replyPatchCall?.body as { toRecipients: unknown[] }).toRecipients,
+      [{ emailAddress: { name: "Alice", address: "alice@example.invalid" } }],
+    );
+
+    // Force 400 on /send and verify draft DELETE cleanup is called and definiteNotSent is set
+    replySendStatus = 400;
+    const callsBefore400Reply = graphCalls.length;
+    await assert.rejects(
+      () =>
+        transport({
+          from: "owner@tenant.example",
+          to: ["alice@example.invalid"],
+          cc: [],
+          bcc: [],
+          subject: "Re: Flagged msg",
+          text: "Reply body",
+          replyToMessageId: replyTargetId,
+        }),
+      (err: Error & { definiteNotSent?: boolean }) => err.definiteNotSent === true,
+    );
+    const failedReplyCalls = graphCalls.slice(callsBefore400Reply);
+    assert.ok(
+      failedReplyCalls.some((c) => c.method === "DELETE" && c.path === "/graph/me/messages/reply-draft-99"),
+    );
+    replySendStatus = origReplyPatch;
+
+    // 8. graphWrite retries 401 once before calling onAuthorizationLost, and calls onAuthorizationLost on persistent 401
+    force401Once = true;
+    const callsBeforeOrganize = graphCalls.length;
+    await provider.organize(replyTargetId, inboxId, "mark_read");
+    const organizeCalls = graphCalls.slice(callsBeforeOrganize).filter((c) => c.path === "/graph/me/messages/g-1");
+    assert.equal(organizeCalls.length, 2);
+    assert.equal(authLostMessages.length, 0);
+
+    force401Always = true;
+    await assert.rejects(() => provider.organize(replyTargetId, inboxId, "mark_read"));
+    assert.equal(authLostMessages.length, 1);
+
+    await assert.rejects(
+      () =>
+        transport({
+          from: "owner@tenant.example",
+          to: ["alice@example.invalid"],
+          cc: [],
+          bcc: [],
+          subject: "Will fail 401",
+          text: "Body",
+        }),
+      (err: Error & { definiteNotSent?: boolean }) => err.definiteNotSent === true,
+    );
+    assert.equal(authLostMessages.length, 2);
+  } finally {
+    delete process.env.CLAMAV_HOST;
+    delete process.env.CLAMAV_PORT;
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("graph send uses draft + createUploadSession chunked PUT for >3MiB attachments without Authorization header", async () => {
+  const calls: Array<{ method: string; url: string; auth?: string; contentRange?: string; bytes?: number }> = [];
+  let uploadedBytes = 0;
+  let baseUrl = "";
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const buf = Buffer.concat(chunks);
+      const url = req.url ?? "";
+      calls.push({
+        method: req.method ?? "",
+        url,
+        auth: req.headers.authorization,
+        contentRange: typeof req.headers["content-range"] === "string" ? req.headers["content-range"] : undefined,
+        bytes: buf.length,
+      });
+      if (url === "/auth/token") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ access_token: "large-att-token", expires_in: 3600 }));
+        return;
+      }
+      if (req.method === "POST" && url === "/graph/me/messages") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "large-draft-1" }));
+        return;
+      }
+      if (req.method === "POST" && url === "/graph/me/messages/large-draft-1/attachments/createUploadSession") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ uploadUrl: `${baseUrl}/upload-session/abc` }));
+        return;
+      }
+      if (req.method === "PUT" && url === "/upload-session/abc") {
+        uploadedBytes += buf.length;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ nextExpectedRanges: [] }));
+        return;
+      }
+      if (req.method === "POST" && url === "/graph/me/messages/large-draft-1/send") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as { port: number };
+  baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    const provider = new graphModule.GraphProvider({
+      connectionId: "graph-large-att",
+      address: "owner@tenant.example",
+      refreshToken: "refresh-large-att",
+      clientId: "cid",
+      clientSecret: "csec",
+      endpoints: {
+        authorizeBase: `${baseUrl}/auth`,
+        graphBase: `${baseUrl}/graph`,
+      },
+    });
+    const bigPayload = Buffer.alloc(4 * 1024 * 1024 + 123, 0x41);
+    const result = await provider.sendTransport()({
+      from: "owner@tenant.example",
+      to: ["Alice <alice@example.invalid>"],
+      cc: [],
+      bcc: [],
+      subject: "Large file",
+      text: "Please check the file.",
+      attachments: [
+        { filename: "big.bin", contentType: "application/octet-stream", content: bigPayload },
+      ],
+    });
+    assert.match(result.providerMessageId, /^graph-sent-/);
+    assert.equal(uploadedBytes, bigPayload.length);
+    const putCalls = calls.filter((c) => c.method === "PUT" && c.url === "/upload-session/abc");
+    assert.equal(putCalls.length, 2);
+    assert.equal(putCalls[0].auth, undefined);
+    assert.equal(putCalls[1].auth, undefined);
+    assert.equal(putCalls[0].contentRange, `bytes 0-${3 * 1024 * 1024 - 1}/${bigPayload.length}`);
+    assert.equal(putCalls[1].contentRange, `bytes ${3 * 1024 * 1024}-${bigPayload.length - 1}/${bigPayload.length}`);
+    assert.ok(calls.some((c) => c.method === "POST" && c.url === "/graph/me/messages/large-draft-1/send"));
+    assert.equal(calls.some((c) => c.url.includes("/sendMail")), false);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 });
 
 after(() => {

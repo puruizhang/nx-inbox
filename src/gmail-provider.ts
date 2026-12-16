@@ -1,10 +1,13 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { calendarInviteFromIcs, isCalendarPart, type CalendarInvite } from "./calendar.js";
+import { htmlToText, unsanitizedHtml } from "./html-mail.js";
 import {
   ATTACHMENT_BYTE_LIMIT,
   AttachmentTooLargeError,
   MailboxActionError,
   assertSafeMailHeaders,
+  normalizeMessageId,
+  parseMessageIdList,
   type AttachmentBytes,
   type FolderRole,
   type Mailbox,
@@ -18,7 +21,7 @@ import {
   type SendTarget,
   type SmtpTransport,
 } from "./providers.js";
-import { verdictFor, type AttachmentScan } from "./virus-scan.js";
+import { clamavScannerFromEnv, verdictFor, type AttachmentScan } from "./virus-scan.js";
 
 export type GmailEndpoints = {
   authorize: string;
@@ -146,6 +149,8 @@ export function buildRfc822(mail: OutgoingMail): string {
     mail.bcc.length ? `Bcc: ${mail.bcc.join(", ")}` : null,
     `Subject: ${encodeHeaderValue(mail.subject)}`,
     `Date: ${new Date().toUTCString()}`,
+    mail.inReplyTo ? `In-Reply-To: ${mail.inReplyTo}` : null,
+    mail.references?.length ? `References: ${mail.references.join(" ")}` : null,
     "MIME-Version: 1.0",
   ].filter((line): line is string => line !== null);
   const attachments = mail.attachments ?? [];
@@ -224,12 +229,29 @@ function decodePart(data?: string): string {
   return Buffer.from(data, "base64url").toString("utf8");
 }
 
+type SharedTokenEntry = {
+  value: string;
+  expiresAt: number;
+  refreshTokenHash: string;
+  refreshToken: string;
+};
+
+const sharedGmailTokens = new Map<string, SharedTokenEntry>();
+const sharedGmailRefreshes = new Map<string, Promise<SharedTokenEntry>>();
+
+function refreshTokenFingerprint(token: string): string {
+  return createHash("sha256").update(token).digest("hex").slice(0, 16);
+}
+
 export class GmailApiProvider implements Provider {
   readonly kind = "gmail" as const;
-  private cachedAccessToken: { value: string; expiresAt: number } | null = null;
   private readonly labelNames = new Map<string, string>();
 
   constructor(private readonly connection: GmailConnection) {}
+
+  private tokenCacheKey(): string {
+    return `${this.connection.connectionId}:${this.endpoints.token}`;
+  }
 
   private get endpoints(): GmailEndpoints {
     return this.connection.endpoints ?? gmailEndpoints();
@@ -252,9 +274,43 @@ export class GmailApiProvider implements Provider {
   }
 
   private async getAccessToken(): Promise<string> {
-    if (this.cachedAccessToken && this.cachedAccessToken.expiresAt > Date.now() + 60_000) {
-      return this.cachedAccessToken.value;
+    const key = this.tokenCacheKey();
+    const currentHash = refreshTokenFingerprint(this.connection.refreshToken);
+    const cached = sharedGmailTokens.get(key);
+    if (
+      cached &&
+      cached.refreshTokenHash === currentHash &&
+      cached.expiresAt > Date.now() + 60_000
+    ) {
+      return cached.value;
     }
+    const flightKey = `${key}:${currentHash}`;
+    const existing = sharedGmailRefreshes.get(flightKey);
+    if (existing) {
+      const entry = await existing;
+      if (entry.refreshToken !== this.connection.refreshToken) {
+        this.connection.refreshToken = entry.refreshToken;
+      }
+      return entry.value;
+    }
+    const pending = this.refreshAccessToken(key, currentHash).finally(() => {
+      if (sharedGmailRefreshes.get(flightKey) === pending) {
+        sharedGmailRefreshes.delete(flightKey);
+      }
+    });
+    sharedGmailRefreshes.set(flightKey, pending);
+    return (await pending).value;
+  }
+
+  private invalidateAccessToken(token: string): void {
+    const key = this.tokenCacheKey();
+    const cached = sharedGmailTokens.get(key);
+    if (cached?.value === token) {
+      sharedGmailTokens.delete(key);
+    }
+  }
+
+  private async refreshAccessToken(key: string, currentHash: string): Promise<SharedTokenEntry> {
     const params = new URLSearchParams({
       grant_type: "refresh_token",
       client_id: this.connection.clientId,
@@ -272,20 +328,30 @@ export class GmailApiProvider implements Provider {
       throw new Error(GMAIL_CONNECTION_FAILED);
     }
     if (!response.ok) {
-      this.connection.onAuthorizationLost?.(AUTHORIZATION_LOST_MESSAGE);
+      if (response.status === 400 || response.status === 401) {
+        sharedGmailTokens.delete(key);
+        this.connection.onAuthorizationLost?.(AUTHORIZATION_LOST_MESSAGE);
+      }
       throw new Error(GMAIL_CONNECTION_FAILED);
     }
     const payload = (await response.json()) as GmailTokenResponse;
     if (!payload.access_token) throw new Error(GMAIL_CONNECTION_FAILED);
-    this.cachedAccessToken = {
-      value: payload.access_token,
-      expiresAt: Date.now() + (payload.expires_in ?? 3600) * 1000,
-    };
+    let nextRefreshToken = this.connection.refreshToken;
+    let nextHash = currentHash;
     if (payload.refresh_token && payload.refresh_token !== this.connection.refreshToken) {
+      nextRefreshToken = payload.refresh_token;
+      nextHash = refreshTokenFingerprint(payload.refresh_token);
       this.connection.refreshToken = payload.refresh_token;
       this.connection.onRefreshTokenRotated?.(payload.refresh_token);
     }
-    return payload.access_token;
+    const entry: SharedTokenEntry = {
+      value: payload.access_token,
+      expiresAt: Date.now() + (payload.expires_in ?? 3600) * 1000,
+      refreshTokenHash: nextHash,
+      refreshToken: nextRefreshToken,
+    };
+    sharedGmailTokens.set(key, entry);
+    return entry;
   }
 
   private async gmail(path: string, init?: RequestInit, allowRetry = true): Promise<Response> {
@@ -304,7 +370,7 @@ export class GmailApiProvider implements Provider {
       throw new Error(GMAIL_CONNECTION_FAILED);
     }
     if (response.status === 401 && allowRetry) {
-      this.cachedAccessToken = null;
+      this.invalidateAccessToken(token);
       return this.gmail(path, init, false);
     }
     if (response.status === 401) {
@@ -430,6 +496,8 @@ export class GmailApiProvider implements Provider {
           receivedAt,
           labels: [this.labelNames.get(labelId) || labelId],
           unread: message.labelIds?.includes("UNREAD") ?? false,
+          starred: Boolean(message.labelIds?.includes("STARRED")),
+          ...(message.threadId ? { conversationId: message.threadId } : {}),
         };
       }
     };
@@ -445,8 +513,13 @@ export class GmailApiProvider implements Provider {
     if (!response.ok) throw new Error(GMAIL_CONNECTION_FAILED);
     const message = (await response.json()) as GmailMessage;
     const labelId = this.labelIdFor(mailboxId);
+    const html = htmlBody(message.payload);
     const text = plainText(message.payload) || "";
     const collected = await this.collectAttachments(gmailId, message.payload);
+    const internetMessageId = normalizeMessageId(headerValue(message.payload, "Message-ID"));
+    const inReplyTo = normalizeMessageId(headerValue(message.payload, "In-Reply-To"));
+    const references = parseMessageIdList(headerValue(message.payload, "References"));
+    const threadId = message.threadId?.trim() || undefined;
     return {
       id: this.messageIdFor(message.id),
       mailboxId: this.mailboxIdFor(labelId),
@@ -456,9 +529,15 @@ export class GmailApiProvider implements Provider {
       receivedAt: message.internalDate ? new Date(Number(message.internalDate)).toISOString() : new Date().toISOString(),
       labels: [this.labelNames.get(labelId) || labelId],
       unread: message.labelIds?.includes("UNREAD") ?? false,
+      starred: Boolean(message.labelIds?.includes("STARRED")),
       text,
+      ...(html ? { rawHtml: unsanitizedHtml(html) } : {}),
       ...(collected.attachments.length ? { attachments: collected.attachments } : {}),
       ...(collected.calendar ? { calendar: collected.calendar } : {}),
+      ...(internetMessageId ? { internetMessageId } : {}),
+      ...(inReplyTo ? { inReplyTo } : {}),
+      ...(references.length ? { references } : {}),
+      ...(threadId ? { conversationId: threadId, threadId } : {}),
     };
   }
 
@@ -478,14 +557,22 @@ export class GmailApiProvider implements Provider {
       const calendarPart = isCalendarPart(contentType, name);
       const isAttachment = Boolean(name) || calendarPart || Boolean(node.body?.attachmentId);
       if (isAttachment && (name || calendarPart)) {
+        const scanner = clamavScannerFromEnv();
+        const exceedsReadCap =
+          !node.body?.data &&
+          Boolean(node.body?.attachmentId) &&
+          (node.body?.size ?? 0) > 2_000_000;
         let bytes: Buffer | undefined;
         if (node.body?.data) bytes = Buffer.from(node.body.data, "base64url");
-        else if (node.body?.attachmentId && (calendarPart || clamavConfigured()) && (node.body.size ?? 0) <= 2_000_000) {
+        else if (node.body?.attachmentId && (calendarPart || scanner) && !exceedsReadCap) {
           bytes = await this.fetchAttachment(gmailId, node.body.attachmentId);
         }
         if (!calendar && calendarPart && bytes) calendar = calendarInviteFromIcs(bytes.toString("utf8")) ?? undefined;
         if (name || node.body?.attachmentId) {
-          const scan = await verdictFor(bytes);
+          const scan: AttachmentScan | undefined =
+            exceedsReadCap && scanner
+              ? { status: "unavailable", engine: scanner.engine, signature: "too_large" }
+              : await verdictFor(bytes);
           attachments.push({
             name: name || "invite.ics",
             contentType,
@@ -582,6 +669,8 @@ export class GmailApiProvider implements Provider {
           : new Date().toISOString(),
         labels: [this.labelNames.get(labelId) || labelId],
         unread: message.labelIds?.includes("UNREAD") ?? false,
+        starred: Boolean(message.labelIds?.includes("STARRED")),
+        ...(message.threadId ? { conversationId: message.threadId } : {}),
       }));
   }
 
@@ -595,10 +684,61 @@ export class GmailApiProvider implements Provider {
 
   private async deliver(mail: OutgoingMail): Promise<{ providerMessageId: string }> {
     const raw = Buffer.from(buildRfc822(mail), "utf8").toString("base64url");
-    const response = await this.gmail("/users/me/messages/send", {
-      method: "POST",
-      body: JSON.stringify({ raw }),
-    });
+    const payloadBody: Record<string, string> = { raw };
+    if (mail.threadId) payloadBody.threadId = mail.threadId;
+    let token: string;
+    try {
+      token = await this.getAccessToken();
+    } catch (error) {
+      throw Object.assign(
+        error instanceof Error ? error : new Error(GMAIL_CONNECTION_FAILED),
+        { definiteNotSent: true },
+      );
+    }
+    let response: Response;
+    try {
+      response = await fetch(`${this.endpoints.api}/users/me/messages/send`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(payloadBody),
+      });
+    } catch {
+      throw new Error(GMAIL_CONNECTION_FAILED);
+    }
+    if (response.status === 401) {
+      this.invalidateAccessToken(token);
+      let retryToken: string;
+      try {
+        retryToken = await this.getAccessToken();
+      } catch (error) {
+        throw Object.assign(
+          error instanceof Error ? error : new Error(GMAIL_CONNECTION_FAILED),
+          { definiteNotSent: true },
+        );
+      }
+      try {
+        response = await fetch(`${this.endpoints.api}/users/me/messages/send`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${retryToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(payloadBody),
+        });
+      } catch {
+        throw new Error(GMAIL_CONNECTION_FAILED);
+      }
+      if (response.status === 401) {
+        this.connection.onAuthorizationLost?.(AUTHORIZATION_LOST_MESSAGE);
+        throw Object.assign(new Error(GMAIL_CONNECTION_FAILED), { definiteNotSent: true });
+      }
+    }
+    if (response.status >= 400 && response.status < 500) {
+      throw Object.assign(new Error(GMAIL_CONNECTION_FAILED), { definiteNotSent: true });
+    }
     if (!response.ok) throw new Error(GMAIL_CONNECTION_FAILED);
     const payload = (await response.json()) as { id?: string };
     return { providerMessageId: payload.id ? `gmail-sent-${payload.id}` : `gmail-sent-${randomUUID()}` };
@@ -658,10 +798,6 @@ export class GmailApiProvider implements Provider {
   }
 }
 
-function clamavConfigured(): boolean {
-  return Boolean((process.env.CLAMAV_HOST ?? "").trim());
-}
-
 function ymd(date: Date): string {
   const year = date.getUTCFullYear();
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
@@ -673,17 +809,30 @@ function splitAddresses(value: string): string[] {
   return value.split(",").map((item) => item.trim()).filter(Boolean);
 }
 
+function htmlBody(part: GmailPart | undefined): string | undefined {
+  if (!part) return undefined;
+  if (part.mimeType?.toLowerCase() === "text/html" && part.body?.data && !part.filename) {
+    return decodePart(part.body.data);
+  }
+  for (const child of part.parts ?? []) {
+    const html = htmlBody(child);
+    if (html) return html;
+  }
+  return undefined;
+}
+
 function plainText(part: GmailPart | undefined): string {
   if (!part) return "";
-  if ((part.mimeType === "text/plain" || !part.mimeType) && part.body?.data && !part.filename) {
+  const mimeType = part.mimeType?.toLowerCase();
+  if ((mimeType === "text/plain" || !mimeType) && part.body?.data && !part.filename) {
     return decodePart(part.body.data);
   }
   for (const child of part.parts ?? []) {
     const text = plainText(child);
     if (text) return text;
   }
-  if (part.mimeType === "text/html" && part.body?.data) {
-    return decodePart(part.body.data).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  if (mimeType === "text/html" && part.body?.data && !part.filename) {
+    return htmlToText(decodePart(part.body.data));
   }
   return "";
 }

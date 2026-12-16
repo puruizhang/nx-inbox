@@ -16,7 +16,7 @@ import {
   MobilePushDispatcher,
   MobilePushStore,
 } from "./mobile-push.js";
-import { ImapSmtpProvider, type Mailbox, type MessageSummary, type SearchOptions } from "./providers.js";
+import { ImapSmtpProvider, type Mailbox, type MessageSummary, type OutgoingMail, type SearchOptions, type SmtpTransportFactory } from "./providers.js";
 import { resetSecurityState } from "./security.js";
 import type { DnsLookupFn } from "./webhook.js";
 
@@ -232,6 +232,25 @@ class SseReader {
       if (this.done) throw new Error("SSE stream closed before matching event arrived");
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new Error("Timed out waiting for SSE event");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, remaining);
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+
+  hasEvent(predicate: (ev: SseEvent) => boolean): boolean {
+    return this.events.some(predicate);
+  }
+
+  async waitClosed(timeoutMs = 3000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!this.done) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("Timed out waiting for SSE stream to close");
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, remaining);
         this.waiters.push(() => {
@@ -618,6 +637,176 @@ describe("PR-2 mobile push, SSE foreground events, notify-preview, and watcher u
     assert.equal(written[3].some((c) => c.includes("event: draft.prepared")), true);
     hub.closeAll();
     assert.equal(hub.streamCount("user-sse"), 0);
+  });
+
+  test("MobileEventHub enforces maxTotalStreams (503), evicts backpressured clients, and replays missed events via Last-Event-ID", async () => {
+    const hub = new MobileEventHub({
+      maxStreamsPerUser: 2,
+      maxTotalStreams: 3,
+      maxBufferedBytes: 2048,
+      replayBufferSize: 2,
+      heartbeatIntervalMs: 60_000,
+    });
+
+    const makeMock = (options: {
+      lastEventId?: string;
+      writeResult?: boolean;
+      writableLength?: number;
+    } = {}) => {
+      let statusCode = 0;
+      const chunks: string[] = [];
+      let ended = false;
+      const req = {
+        headers: options.lastEventId ? { "last-event-id": options.lastEventId } : {},
+        setTimeout: () => {},
+        socket: { setTimeout: () => {} },
+        once: () => req,
+        off: () => req,
+      } as unknown as IncomingMessage;
+      const res = {
+        writableEnded: false,
+        destroyed: false,
+        writableLength: options.writableLength ?? 0,
+        setTimeout: () => {},
+        writeHead: (code: number) => {
+          statusCode = code;
+          return res;
+        },
+        write: (chunk: string) => {
+          chunks.push(chunk);
+          return options.writeResult ?? true;
+        },
+        end: (chunk?: string) => {
+          if (chunk) chunks.push(chunk);
+          (res as { writableEnded: boolean }).writableEnded = true;
+          ended = true;
+        },
+        once: () => res,
+        off: () => res,
+      } as unknown as ServerResponse;
+      return {
+        req,
+        res,
+        chunks,
+        getStatus: () => statusCode,
+        isEnded: () => ended,
+      };
+    };
+
+    const s1 = makeMock();
+    const s2 = makeMock();
+    const s3 = makeMock();
+    const overflow = makeMock();
+    hub.attach("u1", s1.req, s1.res);
+    hub.attach("u2", s2.req, s2.res);
+    hub.attach("u3", s3.req, s3.res);
+    hub.attach("u4", overflow.req, overflow.res);
+
+    assert.equal(hub.streamCount(), 3);
+    assert.equal(overflow.getStatus(), 503);
+    assert.equal(overflow.isEnded(), true);
+
+    const slow = makeMock({ writeResult: false, writableLength: 4096 });
+    hub.closeAll();
+    hub.attach("u-slow", slow.req, slow.res);
+    const slowDelivered = hub.publish("u-slow", "draft.prepared", { resourceId: "d-slow" });
+    assert.equal(slowDelivered, 0);
+    assert.equal(slow.isEnded(), true);
+    assert.equal(hub.streamCount("u-slow"), 0);
+
+    const live = makeMock();
+    hub.attach("u-replay", live.req, live.res);
+    hub.publish("u-replay", "draft.prepared", { resourceId: "d1" });
+    const firstFrame = live.chunks.find((c) => c.includes("d1")) ?? "";
+    const idMatch = firstFrame.match(/^id: ([^\n]+)/m);
+    assert.ok(idMatch, `expected id header in ${firstFrame}`);
+    const cursorAfterD1 = idMatch[1];
+
+    hub.publish("u-replay", "draft.prepared", { resourceId: "d2" });
+    hub.publish("u-replay", "draft.prepared", { resourceId: "d3" });
+
+    const reconnected = makeMock({ lastEventId: cursorAfterD1 });
+    hub.attach("u-replay", reconnected.req, reconnected.res);
+    assert.equal(reconnected.chunks.some((c) => c.includes("d2")), true);
+    assert.equal(reconnected.chunks.some((c) => c.includes("d3")), true);
+    assert.equal(reconnected.chunks.some((c) => c.includes("d1")), false);
+
+    const stale = makeMock({ lastEventId: "old-epoch:1" });
+    hub.attach("u-replay", stale.req, stale.res);
+    assert.equal(stale.chunks.some((c) => c.includes("event: resync")), true);
+    hub.closeAll();
+
+    const tinyHub = new MobileEventHub({ maxTrackedUsers: 1, replayBufferSize: 4, heartbeatIntervalMs: 60_000 });
+    const c1 = makeMock();
+    tinyHub.attach("evict-u1", c1.req, c1.res);
+    tinyHub.publish("evict-u1", "draft.prepared", { resourceId: "e1" });
+    const oldCursor = (c1.chunks.find((c) => c.includes("e1")) ?? "").match(/^id: ([^\n]+)/m)?.[1] ?? "";
+    assert.ok(oldCursor);
+    tinyHub.closeAll();
+    tinyHub.publish("evict-u2", "draft.prepared", { resourceId: "e2" });
+    tinyHub.publish("evict-u1", "draft.prepared", { resourceId: "e3" });
+    const c2 = makeMock({ lastEventId: oldCursor });
+    tinyHub.attach("evict-u1", c2.req, c2.res);
+    assert.equal(c2.chunks.some((c) => c.includes("event: resync")), true);
+    tinyHub.closeAll();
+  });
+
+  test("MobilePushDispatcher bounds concurrent fan-out across users and devices", async () => {
+    const poolDir = mkdtempSync(join(tmpdir(), "nx-push-pool-"));
+    const poolDb = join(poolDir, "push.sqlite");
+    const poolStore = await MobilePushStore.open(poolDb, Buffer.alloc(32, 3));
+    try {
+      for (let u = 0; u < 5; u++) {
+        for (let d = 0; d < 4; d++) {
+          poolStore.upsert({
+            userId: `user-${u}`,
+            sessionTokenHash: `sess-${u}-${d}`,
+            transport: "unifiedpush",
+            endpointOrToken: `https://push.example.com/u${u}-d${d}`,
+            events: ["draft.prepared"],
+            quietHours: null,
+          });
+        }
+      }
+      let inFlight = 0;
+      let peakInFlight = 0;
+      let totalCalls = 0;
+      const dispatcher = new MobilePushDispatcher({
+        store: poolStore,
+        instanceId: "inst-pool",
+        maxConcurrent: 4,
+        deliverOptions: {
+          lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+          fetchImpl: async () => {
+            inFlight += 1;
+            totalCalls += 1;
+            if (inFlight > peakInFlight) peakInFlight = inFlight;
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            inFlight -= 1;
+            return new Response("ok", { status: 201 });
+          },
+        },
+      });
+      const [firstBatch, secondBatch] = await Promise.all([
+        dispatcher.dispatchToUsers(
+          ["user-0", "user-1", "user-2"],
+          "draft.prepared",
+          { resourceId: "draft_pool_1" },
+        ),
+        dispatcher.dispatchToUsers(
+          ["user-3", "user-4"],
+          "draft.prepared",
+          { resourceId: "draft_pool_2" },
+        ),
+      ]);
+      assert.equal(firstBatch.length + secondBatch.length, 20);
+      assert.equal(totalCalls, 20);
+      assert.ok(peakInFlight <= 4, `expected peak concurrency <= 4, got ${peakInFlight}`);
+      assert.ok(peakInFlight >= 2, `expected parallel fan-out, got peak ${peakInFlight}`);
+    } finally {
+      poolStore.close();
+      rmSync(poolDir, { recursive: true, force: true });
+    }
   });
 
   test("end-to-end: zero-body push & SSE, idempotency, owner+confirm recipients, sanitized notify-preview (0 audit pollution), SSRF, session cascade, and MailWatcher union", async () => {
@@ -1302,6 +1491,428 @@ describe("PR-2 mobile push, SSE foreground events, notify-preview, and watcher u
       sseAlice.close();
       sseBob.close();
       sseWatcher.close();
+      app.close();
+    }
+  });
+
+  test("MobileEventHub tracks connected users, rotates/disconnects session hashes, and notifies on 0<->1 transitions", async () => {
+    let changes = 0;
+    const hub = new MobileEventHub({
+      maxStreamsPerUser: 2,
+      heartbeatIntervalMs: 60_000,
+      onConnectionsChanged: () => {
+        changes += 1;
+      },
+    });
+    const makeMock = () => {
+      const listeners = new Map<string, Array<() => void>>();
+      let ended = false;
+      const req = {
+        headers: {},
+        setTimeout: () => {},
+        socket: { setTimeout: () => {} },
+        once: (ev: string, fn: () => void) => {
+          const list = listeners.get(ev) ?? [];
+          list.push(fn);
+          listeners.set(ev, list);
+          return req;
+        },
+        off: () => req,
+      } as unknown as IncomingMessage;
+      const res = {
+        writableEnded: false,
+        destroyed: false,
+        setTimeout: () => {},
+        writeHead: () => res,
+        write: () => true,
+        end: () => {
+          ended = true;
+          (res as { writableEnded: boolean }).writableEnded = true;
+          for (const fn of listeners.get("close") ?? []) fn();
+        },
+        once: () => res,
+        off: () => res,
+      } as unknown as ServerResponse;
+      return { req, res, isEnded: () => ended };
+    };
+
+    const s1 = makeMock();
+    const s2 = makeMock();
+    hub.attach("u1", s1.req, s1.res, { sessionTokenHash: "hash-1" });
+    assert.equal(changes, 1);
+    assert.deepEqual(hub.listConnectedUserIds(), ["u1"]);
+
+    hub.attach("u1", s2.req, s2.res, { sessionTokenHash: "hash-2" });
+    assert.equal(changes, 1);
+
+    hub.rotateSessionHash("hash-1", "hash-1-rot");
+    assert.equal(hub.disconnectSession("hash-1"), 0);
+    assert.equal(hub.disconnectSession("hash-1-rot"), 1);
+    assert.equal(s1.isEnded(), true);
+    assert.equal(s2.isEnded(), false);
+    assert.equal(changes, 1);
+
+    assert.equal(hub.disconnectUser("u1"), 1);
+    assert.equal(s2.isEnded(), true);
+    assert.equal(changes, 2);
+    assert.deepEqual(hub.listConnectedUserIds(), []);
+
+    // Replacement eviction at maxStreamsPerUser=1 keeps user connected without spurious 1->0->1
+    const singleHub = new MobileEventHub({
+      maxStreamsPerUser: 1,
+      heartbeatIntervalMs: 60_000,
+      onConnectionsChanged: () => {
+        changes += 1;
+      },
+    });
+    const r1 = makeMock();
+    const r2 = makeMock();
+    singleHub.attach("u2", r1.req, r1.res, { sessionTokenHash: "h-r1" });
+    assert.equal(changes, 3);
+    singleHub.attach("u2", r2.req, r2.res, { sessionTokenHash: "h-r2" });
+    assert.equal(r1.isEnded(), true);
+    assert.equal(singleHub.streamCount("u2"), 1);
+    assert.deepEqual(singleHub.listConnectedUserIds(), ["u2"]);
+    assert.equal(changes, 3);
+    singleHub.closeAll();
+    assert.equal(changes, 4);
+  });
+
+  test("SSE mail.received is decoupled from push subscriptions, draft.sent/rejected fan out, session revocation/rotation closes SSE, and setMailboxGrant invalidates cache & watcher", async () => {
+    const db = new Database(authPath);
+    db.exec(`
+      DELETE FROM access_tokens;
+      DELETE FROM mailbox_grants;
+      DELETE FROM user_mailboxes;
+      DELETE FROM user_oauth_connections;
+      DELETE FROM sessions;
+      DELETE FROM users;
+    `);
+    const nowIso = "2026-12-14T10:00:00.000Z";
+    const insertUser = db.prepare(
+      "INSERT INTO users (id, email, password_hash, verified, created_at, role) VALUES (?, ?, ?, 1, ?, ?)",
+    );
+    for (const [id, email, role] of [
+      ["alice", "alice@example.test", "admin"],
+      ["bob", "bob@example.test", "member"],
+      ["charlie", "charlie@example.test", "approver"],
+      ["dave", "dave@example.test", "member"],
+      ["sse-only", "sse-only@example.test", "member"],
+    ] as const) {
+      insertUser.run(id, email, "", nowIso, role);
+    }
+    const insertSession = db.prepare(
+      "INSERT INTO sessions (token_hash, user_id, expires_at, client_type, session_id, platform, created_at) VALUES (?, ?, ?, 'mobile', ?, 'ios', ?)",
+    );
+    const aliceMob = "nxs_waveb_alice_1";
+    const bobMob = "nxs_waveb_bob_1";
+    const charlieMob = "nxs_waveb_charlie_1";
+    const daveMob = "nxs_waveb_dave_1";
+    const sseOnlyMob = "nxs_waveb_sseonly_1";
+    const expiresFuture = Date.now() + 86_400_000;
+    insertSession.run(sha256Hex(aliceMob), "alice", expiresFuture, "sess_wb_alice", nowIso);
+    insertSession.run(sha256Hex(bobMob), "bob", expiresFuture, "sess_wb_bob", nowIso);
+    insertSession.run(sha256Hex(charlieMob), "charlie", expiresFuture, "sess_wb_charlie", nowIso);
+    insertSession.run(sha256Hex(daveMob), "dave", expiresFuture, "sess_wb_dave", nowIso);
+    insertSession.run(sha256Hex(sseOnlyMob), "sse-only", expiresFuture, "sess_wb_sse", nowIso);
+
+    db.prepare(
+      "INSERT INTO user_mailboxes (id, user_id, address, host, port, username, secret, created_at, enabled, status, smtp_host, smtp_port, smtp_username) VALUES (?, ?, ?, ?, 993, ?, ?, ?, 1, 'connected', ?, 465, ?)",
+    ).run("alice-imap", "alice", "alice@example.test", "imap.alice.test", "alice", encryptCred("pw"), nowIso, "smtp.alice.test", "alice");
+    db.prepare(
+      "INSERT INTO user_mailboxes (id, user_id, address, host, port, username, secret, created_at, enabled, status) VALUES (?, ?, ?, ?, 993, ?, ?, ?, 1, 'connected')",
+    ).run("sse-imap", "sse-only", "sse@example.test", "imap.sse.test", "sse", encryptCred("pw"), nowIso);
+    db.prepare("INSERT INTO mailbox_grants (user_id, mailbox_id, level) VALUES ('bob', 'alice-imap', 'draft')").run();
+    db.prepare("INSERT INTO mailbox_grants (user_id, mailbox_id, level) VALUES ('charlie', 'alice-imap', 'confirm')").run();
+    db.prepare("INSERT INTO mailbox_grants (user_id, mailbox_id, level) VALUES ('dave', 'alice-imap', 'read')").run();
+    const bobApiToken = "nxi_waveb_bob_api";
+    db.prepare(
+      "INSERT INTO access_tokens (id, user_id, name, profile, mailbox_ids, token_hash, created_at) VALUES ('tok_wb_bob', 'bob', 'bob-draft', 'draft', ?, ?, ?)",
+    ).run(JSON.stringify(["alice-imap"]), sha256Hex(bobApiToken), nowIso);
+    db.close();
+
+    const sseInboxId = `sse-imap-${suffix}`;
+    const aliceInboxId = `alice-imap-${suffix}`;
+    fakeInboxByPrefix.set("sse-imap", [
+      {
+        id: "sse-imap-msg-old",
+        mailboxId: sseInboxId,
+        subject: "Initial",
+        from: "init@example.test",
+        receivedAt: "2026-12-14T09:00:00.000Z",
+        labels: ["INBOX"],
+      },
+    ]);
+    fakeInboxByPrefix.set("alice-imap", [
+      {
+        id: "alice-imap-msg-1",
+        mailboxId: aliceInboxId,
+        subject: "Alice Initial",
+        from: "sender@example.test",
+        receivedAt: "2026-12-14T09:00:00.000Z",
+        labels: ["INBOX"],
+      },
+    ]);
+
+    const sentPayloads: OutgoingMail[] = [];
+    const smtpFactory: SmtpTransportFactory = () => async (mail) => {
+      sentPayloads.push(mail);
+      return { providerMessageId: `smtp-wb-${sentPayloads.length}` };
+    };
+    const pushRequests: string[] = [];
+    const watcherHooks: { watcher: MailWatcher | null } = { watcher: null };
+    const prevDryRun = process.env.NX_INBOX_SEND_DRY_RUN;
+    process.env.NX_INBOX_PUSH_RELAY_URL = "https://relay.example.com/push";
+    const app = await createApp({
+      smtpTransportFactory: smtpFactory,
+      enableMailWatcher: true,
+      mailWatcherOptions: {
+        enableImapIdle: false,
+        imapFallbackIntervalMs: 600_000,
+        oauthPollIntervalMs: 600_000,
+        onReady: (w) => {
+          watcherHooks.watcher = w;
+        },
+      },
+      mobilePushDeliverOptions: {
+        lookup: publicLookup,
+        fetchImpl: async (_url, init) => {
+          pushRequests.push(String(init?.body ?? ""));
+          return new Response("ok", { status: 200 });
+        },
+      },
+    });
+    runningServers.push(app);
+    await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+    const port = (app.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    // Wait for watcher to seed initial empty targets
+    assert.ok(watcherHooks.watcher);
+    const sseOnly = new SseReader(`${base}/api/mobile/events`, { "x-nx-session": sseOnlyMob });
+    const sseAlice = new SseReader(`${base}/api/mobile/events`, { "x-nx-session": aliceMob });
+    const sseBob = new SseReader(`${base}/api/mobile/events`, { "x-nx-session": bobMob });
+    const sseCharlie = new SseReader(`${base}/api/mobile/events`, { "x-nx-session": charlieMob });
+    const sseDave = new SseReader(`${base}/api/mobile/events`, { "x-nx-session": daveMob });
+
+    try {
+      await sseOnly.nextEvent((e) => e.event === "ready");
+      await sseAlice.nextEvent((e) => e.event === "ready");
+      await sseBob.nextEvent((e) => e.event === "ready");
+      await sseCharlie.nextEvent((e) => e.event === "ready");
+      await sseDave.nextEvent((e) => e.event === "ready");
+
+      // 1. SSE-only user (zero push subscriptions!) receives mail.received over SSE and triggers zero OS pushes
+      await watcherHooks.watcher!.reconcileConnection("sse-imap");
+      fakeInboxByPrefix.set("sse-imap", [
+        ...(fakeInboxByPrefix.get("sse-imap") ?? []),
+        {
+          id: "sse-imap-msg-2",
+          mailboxId: sseInboxId,
+          subject: "SSE Only New Mail",
+          from: "news@example.test",
+          receivedAt: "2026-12-14T10:05:00.000Z",
+          labels: ["INBOX"],
+          unread: true,
+        },
+      ]);
+      await watcherHooks.watcher!.reconcileConnection("sse-imap");
+      const sseMail = await sseOnly.nextEvent((e) => e.event === "mail.received");
+      assert.equal(sseMail.data.resourceId, "sse-imap-msg-2");
+      assert.equal(pushRequests.length, 0);
+
+      // 2. draft.rejected SSE event delivered to owner + confirm grantees, not read-only Dave
+      const d1 = await mcpCall(app, bobApiToken, "prepare_draft", {
+        mailboxId: aliceInboxId,
+        to: ["partner@example.test"],
+        subject: "Reject SSE Test",
+        text: "Reject body",
+        idempotency_key: "wb-rej-1",
+      });
+      const draft1Id = String(d1.body.result.structuredContent.draftId);
+      assert.equal(
+        (await call(app, {
+          method: "POST",
+          path: `/api/mail/drafts/${draft1Id}/reject`,
+          headers: { "x-nx-session": charlieMob },
+          body: { reason: "wrong_recipient" },
+        })).status,
+        200,
+      );
+      assert.equal((await sseAlice.nextEvent((e) => e.event === "draft.rejected" && e.data.resourceId === draft1Id)).data.resourceId, draft1Id);
+      assert.equal((await sseBob.nextEvent((e) => e.event === "draft.rejected" && e.data.resourceId === draft1Id)).data.resourceId, draft1Id);
+      assert.equal((await sseCharlie.nextEvent((e) => e.event === "draft.rejected" && e.data.resourceId === draft1Id)).data.resourceId, draft1Id);
+
+      // 3. draft.sent emitted ONLY on real send (not dry-run or replay) to owner + confirm grantees
+      const d2 = await mcpCall(app, bobApiToken, "prepare_draft", {
+        mailboxId: aliceInboxId,
+        to: ["partner@example.test"],
+        subject: "Sent SSE Test",
+        text: "Sent body",
+        idempotency_key: "wb-sent-1",
+      });
+      const draft2Id = String(d2.body.result.structuredContent.draftId);
+      const dryRes = await call(app, {
+        method: "POST",
+        path: `/api/mail/drafts/${draft2Id}/send`,
+        headers: { "x-nx-session": aliceMob },
+        body: { confirmed: true, dryRun: true },
+      });
+      assert.equal(dryRes.status, 200);
+      assert.equal(dryRes.body.dryRun, true);
+      assert.equal(sseAlice.hasEvent((e) => e.event === "draft.sent"), false);
+
+      process.env.NX_INBOX_SEND_DRY_RUN = "false";
+      const realRes = await call(app, {
+        method: "POST",
+        path: `/api/mail/drafts/${draft2Id}/send`,
+        headers: { "x-nx-session": charlieMob },
+        body: { confirmed: true },
+      });
+      assert.equal(realRes.status, 200, JSON.stringify(realRes.body));
+      assert.equal(realRes.body.sent, true);
+      assert.equal((await sseAlice.nextEvent((e) => e.event === "draft.sent" && e.data.resourceId === draft2Id)).data.resourceId, draft2Id);
+      assert.equal((await sseBob.nextEvent((e) => e.event === "draft.sent" && e.data.resourceId === draft2Id)).data.resourceId, draft2Id);
+      assert.equal((await sseCharlie.nextEvent((e) => e.event === "draft.sent" && e.data.resourceId === draft2Id)).data.resourceId, draft2Id);
+
+      // Replay must not emit a duplicate draft.sent
+      const replayRes = await call(app, {
+        method: "POST",
+        path: `/api/mail/drafts/${draft2Id}/send`,
+        headers: { "x-nx-session": charlieMob },
+        body: { confirmed: true },
+      });
+      assert.equal(replayRes.status, 200);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(sseAlice.hasEvent((e) => e.event === "draft.sent"), false);
+      assert.equal(sseDave.hasEvent((e) => e.event === "draft.rejected" || e.event === "draft.sent"), false);
+
+      // 4. setMailboxGrant revocation invalidates MailCache for that user+connection and stops MailWatcher SSE delivery
+      await watcherHooks.watcher!.reconcileConnection("alice-imap");
+      const cachedSearch = await call(app, {
+        path: `/api/mail/search?query=&mailboxId=${encodeURIComponent(aliceInboxId)}`,
+        headers: { "x-nx-session": daveMob },
+      });
+      assert.equal(cachedSearch.status, 200);
+      const cacheDbBefore = new Database(cachePath);
+      const daveCachedBefore = (
+        cacheDbBefore
+          .prepare("SELECT COUNT(*) AS c FROM cached_messages WHERE owner_key='dave' AND connection_id='alice-imap'")
+          .get() as { c: number }
+      ).c;
+      cacheDbBefore.close();
+      assert.ok(daveCachedBefore > 0);
+
+      // Revoke Dave's grant via Web session
+      const grantDb = new Database(authPath);
+      const aliceWebTok = "web-alice-grant-tok";
+      grantDb.prepare("INSERT INTO sessions (token_hash, user_id, expires_at, client_type, session_id, platform, created_at) VALUES (?, 'alice', ?, 'web', 'sess_wb_alice_web', 'web', ?)").run(
+        sha256Hex(aliceWebTok),
+        expiresFuture,
+        nowIso,
+      );
+      grantDb.close();
+      const revokeGrant = await call(app, {
+        method: "POST",
+        path: "/api/account/grants",
+        headers: { cookie: `nx_inbox_session=${aliceWebTok}` },
+        body: { userId: "dave", mailboxId: "alice-imap", level: "none" },
+      });
+      assert.equal(revokeGrant.status, 200);
+
+      const cacheDbAfter = new Database(cachePath);
+      const daveCachedAfter = (
+        cacheDbAfter
+          .prepare("SELECT COUNT(*) AS c FROM cached_messages WHERE owner_key='dave' AND connection_id='alice-imap'")
+          .get() as { c: number }
+      ).c;
+      cacheDbAfter.close();
+      assert.equal(daveCachedAfter, 0);
+
+      // New mail on alice-imap reaches Alice (SSE) but NOT Dave (revoked)
+      fakeInboxByPrefix.set("alice-imap", [
+        ...(fakeInboxByPrefix.get("alice-imap") ?? []),
+        {
+          id: "alice-imap-msg-2",
+          mailboxId: aliceInboxId,
+          subject: "After Revoke",
+          from: "sender@example.test",
+          receivedAt: "2026-12-14T10:10:00.000Z",
+          labels: ["INBOX"],
+          unread: true,
+        },
+      ]);
+      await watcherHooks.watcher!.reconcileConnection("alice-imap");
+      const aliceNewMail = await sseAlice.nextEvent((e) => e.event === "mail.received" && e.data.resourceId === "alice-imap-msg-2");
+      assert.equal(aliceNewMail.data.resourceId, "alice-imap-msg-2");
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(sseDave.hasEvent((e) => e.event === "mail.received"), false);
+
+      // 5. Refresh rotates SSE session hash so revoking the rotated session closes the open SSE stream
+      const refreshedBob = await call(app, {
+        method: "POST",
+        path: "/api/auth/mobile/refresh",
+        headers: { "x-nx-session": bobMob },
+      });
+      assert.equal(refreshedBob.status, 200);
+      const bobMob2 = String(refreshedBob.body.sessionToken);
+      assert.equal(
+        (await call(app, {
+          method: "DELETE",
+          path: "/api/account/sessions/sess_wb_bob",
+          headers: { "x-nx-session": bobMob2 },
+        })).status,
+        200,
+      );
+      await sseBob.waitClosed();
+
+      // Password reset closes Alice's SSE stream immediately
+      const forgotAlice = await call(app, {
+        method: "POST",
+        path: "/api/auth/forgot",
+        body: { email: "alice@example.test" },
+      });
+      assert.equal(
+        (await call(app, {
+          method: "POST",
+          path: "/api/auth/reset",
+          body: { email: "alice@example.test", code: forgotAlice.body.testCode, password: "new-alice-pass-1" },
+        })).status,
+        200,
+      );
+      await sseAlice.waitClosed();
+
+      // 6. SSE session revocation still disconnects when mobilePushStore is null
+      const appNoPush = await createApp({ mobilePushStore: null });
+      runningServers.push(appNoPush);
+      await new Promise<void>((resolve) => appNoPush.listen(0, "127.0.0.1", resolve));
+      const noPushPort = (appNoPush.address() as { port: number }).port;
+      const sseCharNoPush = new SseReader(`http://127.0.0.1:${noPushPort}/api/mobile/events`, {
+        "x-nx-session": charlieMob,
+      });
+      try {
+        await sseCharNoPush.nextEvent((e) => e.event === "ready");
+        assert.equal(
+          (await call(appNoPush, {
+            method: "POST",
+            path: "/api/auth/mobile/logout",
+            headers: { "x-nx-session": charlieMob },
+          })).status,
+          200,
+        );
+        await sseCharNoPush.waitClosed();
+      } finally {
+        sseCharNoPush.close();
+        appNoPush.close();
+      }
+    } finally {
+      if (prevDryRun === undefined) delete process.env.NX_INBOX_SEND_DRY_RUN;
+      else process.env.NX_INBOX_SEND_DRY_RUN = prevDryRun;
+      sseOnly.close();
+      sseAlice.close();
+      sseBob.close();
+      sseCharlie.close();
+      sseDave.close();
       app.close();
     }
   });

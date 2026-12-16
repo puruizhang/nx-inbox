@@ -10,16 +10,22 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
 import {
   registerClockOffsetListener,
   registerSessionExpiredListener,
+  registerSessionRefreshedListener,
   resolveValidSessionToken,
 } from "@/api/client";
+import { purgeCachedAttachments } from "@/mail/mail-utils";
 import {
   configureForegroundNotificationHandler,
   hydrateForegroundNotification,
 } from "@/push/push-service";
-import { extractNotificationData, resolveNotificationRoute } from "@/push/push-utils";
+import {
+  extractNotificationData,
+  resolveNotificationRoute,
+  resolveSseInvalidationKeys,
+} from "@/push/push-utils";
 import { MobileSseClient } from "@/push/sse-client";
 import { useActiveInstance, useAppStore } from "@/state/app-store";
-import { draftDetailQueryKey, purgeSensitiveMemoryCaches, queryClient } from "@/state/query-client";
+import { purgeSensitiveMemoryCaches, queryClient } from "@/state/query-client";
 import { useTheme } from "@/theme/tokens";
 
 const BACKGROUND_PURGE_THRESHOLD_MS = 60_000;
@@ -84,57 +90,32 @@ function RootNavigator() {
     return () => receivedSub.remove();
   }, []);
 
+  const activeBaseUrl = activeInstance?.baseUrl ?? null;
+
   useEffect(() => {
-    if (!hydrated || !activeInstance) {
+    if (!hydrated || !activeInstanceId || !activeBaseUrl) {
       useAppStore.getState().setSseStatus("offline");
       return;
     }
 
     const sseClient = new MobileSseClient({
-      baseUrl: activeInstance.baseUrl,
-      getSessionToken: () => resolveValidSessionToken(activeInstance),
+      baseUrl: activeBaseUrl,
+      getSessionToken: async () => {
+        const latest = useAppStore
+          .getState()
+          .instances.find((item) => item.id === activeInstanceId);
+        if (!latest) return null;
+        return resolveValidSessionToken(latest);
+      },
       onStatusChange: (status) => {
         useAppStore.getState().setSseStatus(status);
       },
       onUnauthorized: () => {
-        purgeSensitiveMemoryCaches();
-        useAppStore.getState().markSessionExpired(activeInstance.id);
+        void useAppStore.getState().expireInstanceSession(activeInstanceId);
       },
       onEvent: (frame) => {
-        let parsed: Record<string, unknown> = {};
-        if (frame.data) {
-          try {
-            const raw: unknown = JSON.parse(frame.data);
-            if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-              parsed = raw as Record<string, unknown>;
-            }
-          } catch {
-          }
-        }
-        const eventName =
-          frame.event === "message" && typeof parsed.event === "string"
-            ? parsed.event
-            : frame.event;
-        const resourceId = typeof parsed.resourceId === "string" ? parsed.resourceId : "";
-
-        if (
-          eventName === "draft.prepared" ||
-          eventName === "approval.requested" ||
-          eventName === "draft.expiring"
-        ) {
-          void queryClient.invalidateQueries({ queryKey: ["gate-queue", activeInstance.id] });
-          void queryClient.invalidateQueries({ queryKey: ["gate", activeInstance.id] });
-          if (resourceId) {
-            void queryClient.invalidateQueries({
-              queryKey: draftDetailQueryKey(activeInstance.id, resourceId),
-            });
-          }
-          return;
-        }
-
-        if (eventName === "mail.received") {
-          void queryClient.invalidateQueries({ queryKey: ["inbox-headers", activeInstance.id] });
-          void queryClient.invalidateQueries({ queryKey: ["inbox", activeInstance.id] });
+        for (const queryKey of resolveSseInvalidationKeys(frame, activeInstanceId)) {
+          void queryClient.invalidateQueries({ queryKey });
         }
       },
     });
@@ -144,12 +125,14 @@ function RootNavigator() {
       sseClient.stop();
       useAppStore.getState().setSseStatus("offline");
     };
-  }, [hydrated, activeInstance]);
+  }, [hydrated, activeInstanceId, activeBaseUrl]);
 
   useEffect(() => {
     registerSessionExpiredListener((instanceId) => {
-      purgeSensitiveMemoryCaches();
-      useAppStore.getState().markSessionExpired(instanceId);
+      void useAppStore.getState().expireInstanceSession(instanceId);
+    });
+    registerSessionRefreshedListener((instanceId, sessionId, expiresAt) => {
+      useAppStore.getState().updateInstanceSession(instanceId, sessionId, expiresAt);
     });
     registerClockOffsetListener((offsetMs) => {
       const activeId = useAppStore.getState().activeInstanceId;
@@ -159,6 +142,7 @@ function RootNavigator() {
     });
     return () => {
       registerSessionExpiredListener(null);
+      registerSessionRefreshedListener(null);
       registerClockOffsetListener(null);
     };
   }, []);
@@ -173,9 +157,9 @@ function RootNavigator() {
         const bgAt = backgroundAtRef.current;
         backgroundAtRef.current = null;
         if (bgAt !== null && Date.now() - bgAt > BACKGROUND_PURGE_THRESHOLD_MS) {
-          // Enforce privacy contract: purge draft snapshots, compose handoff, and message bodies after >60s background.
           purgeSensitiveMemoryCaches();
           useAppStore.getState().setComposeHandoff(null);
+          void purgeCachedAttachments();
           void queryClient.invalidateQueries({ queryKey: ["gate-queue"] });
         }
       }
@@ -295,10 +279,19 @@ function RootNavigator() {
 
   useEffect(() => {
     if (!hydrated || !sessionExpiredInstanceId) return;
+    const state = useAppStore.getState();
+    const hasRemaining = state.instances.length > 0;
+    const serverUrl = state.lastExpiredServerUrl;
+    const allowLan = state.lastExpiredAllowInsecureLan;
     clearSessionExpired();
     router.replace({
       pathname: "/(auth)/login",
-      params: { reason: "expired" },
+      params: {
+        reason: "expired",
+        ...(hasRemaining ? { add: "1" } : {}),
+        ...(serverUrl ? { serverUrl } : {}),
+        ...(allowLan ? { allowInsecureLan: "1" } : {}),
+      },
     });
   }, [hydrated, sessionExpiredInstanceId, clearSessionExpired, router]);
 

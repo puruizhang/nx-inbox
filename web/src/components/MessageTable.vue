@@ -34,7 +34,7 @@ function avatarTone(sender: string): string {
       class="mail-row"
       :class="{ unread: message.unread }"
       :style="{ '--stagger': Math.min(idx, 10) }"
-      :to="`/mail/${encodeURIComponent(message.id)}?mailboxId=${message.mailboxId}`"
+      :to="`/mail/${encodeURIComponent(message.id)}?mailboxId=${encodeURIComponent(message.mailboxId)}`"
       @click="rememberMailPreview(message)"
       ><i class="unread-cell"><span v-if="message.unread" class="unread-dot"></span></i><span class="avatar" :class="avatarTone(message.from)">{{ message.from.trim().slice(0,1).toUpperCase() }}</span><span class="mail-copy"><b class="sender">{{ message.from }}</b><strong class="subject">{{ message.subject }}</strong><small>{{ message.text?.replace(/\s+/g, " ").slice(0, 110) || "打开查看邮件内容" }}</small></span><span v-if="message.labels?.[0]" class="folder-tag"><AppIcon name="folder" :size="12" />{{ message.labels[0] }}</span><span class="mail-time">{{ new Date(message.receivedAt).toLocaleString("zh-CN") }}</span><span v-if="message.attachments?.length" class="clip-pill" :title="`${message.attachments.length} 个附件`"><AppIcon name="paperclip" :size="13" /><span>{{ message.attachments.length }}</span></span><span v-if="matchScope" class="scope-badge">{{ matchScope }}</span></router-link
     >

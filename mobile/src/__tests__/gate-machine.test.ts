@@ -59,6 +59,16 @@ test("DraftGateState transitions cover loading, dry-run, 409 lock, sent, rejecte
   state = draftGateReducer(state, { type: "SEND_LOCKED", draftId: DRAFT_ID });
   assert.deepEqual(state, { kind: "sending", draftId: DRAFT_ID });
 
+  state = draftGateReducer(state, {
+    type: "LOAD_SUCCESS",
+    draftId: DRAFT_ID,
+    status: "send_unknown",
+    remainingMs: 90_000,
+  });
+  assert.deepEqual(state, { kind: "send_unknown", draftId: DRAFT_ID });
+  state = draftGateReducer(state, { type: "SEND_UNKNOWN", draftId: DRAFT_ID });
+  assert.deepEqual(state, { kind: "send_unknown", draftId: DRAFT_ID });
+
   // Reloading prepared -> real send succeeds
   state = draftGateReducer(state, {
     type: "LOAD_SUCCESS",

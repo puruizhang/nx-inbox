@@ -37,3 +37,22 @@ test("allowlist is case-insensitive and disabled policy means no extra rejection
     "recipient_not_allowlisted",
   );
 });
+
+test("allowlist parses display-name recipients and rejects spoofed or multi-address strings", () => {
+  const policy = { enabled: true as const, addresses: ["A@Example.test"] };
+  assert.equal(allowlistRejection(["Alice <a@example.test>"], policy), null);
+  assert.equal(allowlistRejection(['"Doe, Alice" <A@Example.test>'], policy), null);
+  assert.equal(allowlistRejection(["<a@example.test>"], policy), null);
+
+  for (const rejected of [
+    '"a@example.test" <evil@example.test>',
+    "a@example.test, evil@example.test",
+    "Alice <a@example.test> <evil@example.test>",
+    "Group: a@example.test;",
+    "a@example.test\r\nBcc: evil@example.test",
+    "not-an-address",
+    "",
+  ]) {
+    assert.equal(allowlistRejection([rejected], policy), "recipient_not_allowlisted", rejected);
+  }
+});

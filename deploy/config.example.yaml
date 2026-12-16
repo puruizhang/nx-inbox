@@ -14,7 +14,7 @@ roles:
   sender:
     scopes: [read, organize, draft, send]
   admin:
-    scopes: [read, organize, draft, send, delete]
+    scopes: [read, organize, draft, send]
 
 accounts:
   - id: primary

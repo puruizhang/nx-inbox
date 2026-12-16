@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from "node:
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Database } from "better-sqlite3";
+import { hardenDbFilePermissions } from "./security.js";
 import { isWebhookEventName, type WebhookDeliveryEventName, type WebhookEventName } from "./webhook.js";
 
 export type WebhookRecord = {
@@ -170,6 +171,7 @@ export class WebhookStore {
       );
       CREATE INDEX IF NOT EXISTS idx_webhook_seen_conn ON webhook_seen_messages (connection_id, seen_at DESC);
     `);
+    hardenDbFilePermissions(path);
     return new WebhookStore(db, key);
   }
 

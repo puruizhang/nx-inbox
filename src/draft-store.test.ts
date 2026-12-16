@@ -9,6 +9,7 @@ import {
   DraftStoreUnavailableError,
   DraftValidationError,
   IdempotencyConflictError,
+  STALE_SENDING_MS,
   type DraftSnapshot,
 } from "./draft-store.js";
 import { sanitizeAuditMetadata } from "./server.js";
@@ -48,7 +49,8 @@ test("beginSend atomically rechecks duplicate and connection quota across databa
     assert.deepEqual(first.beginSend("a", one, now, checks), { kind: "begin" });
     assert.deepEqual(second.beginSend("a", duplicate, now, checks), { kind: "duplicate" });
     assert.deepEqual(second.beginSend("b", shared, now, checks), { kind: "quota-exceeded" });
-    assert.equal(second.submissionsSince("a", new Date(now.getTime() + 3600000)), 1);
+    assert.equal(second.submissionsSince("a", now), 1);
+    assert.equal(second.submissionsSince("a", new Date(now.getTime() + 3600000)), 0);
     first.abortSend("a", one);
     assert.deepEqual(second.beginSend("b", shared, now, checks), { kind: "begin" });
     second.completeSend("b", shared, "smtp-shared", now);
@@ -362,6 +364,42 @@ test("completeSend records the provider id and clears ciphertext; abortSend rest
   }
 });
 
+test("markSendUnknown persists across reopen, blocks resend, and counts toward duplicate and quota", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "nx-inbox-unknown-"));
+  const path = join(directory, "accounts.sqlite");
+  const now = new Date("2026-11-30T09:00:00.000Z");
+  let store = await DraftStore.open(path, KEY);
+  try {
+    const first = store.createDraft({
+      owner: "user-a",
+      input: baseInput(),
+      idempotencyKey: "unknown-1",
+      now,
+      dryRun: false,
+    });
+    const dup = store.createDraft({
+      owner: "user-a",
+      input: baseInput(),
+      idempotencyKey: "unknown-2",
+      now,
+      dryRun: false,
+    });
+    assert.deepEqual(store.beginSend("user-a", first.draftId, now), { kind: "begin" });
+    store.markSendUnknown("user-a", first.draftId, now);
+    store.close();
+
+    store = await DraftStore.open(path, KEY);
+    const reopened = store.getDraft("user-a", first.draftId, new Date(now.getTime() + 60 * 60_000));
+    assert.equal(reopened?.status, "send_unknown");
+    assert.deepEqual(store.beginSend("user-a", first.draftId, now), { kind: "send-unknown" });
+    assert.equal(store.hasRecentExactDuplicate("user-a", dup.draftId, new Date(now.getTime() - 60_000)), true);
+    assert.equal(store.submissionsSince("user-a", new Date(now.getTime() - 60_000)), 1);
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("submissionsSince counts only completed submissions inside the rolling window", async () => {
   const directory = mkdtempSync(join(tmpdir(), "nx-inbox-quota-"));
   const store = await DraftStore.open(join(directory, "accounts.sqlite"), KEY);
@@ -519,6 +557,106 @@ test("exact duplicate looks at sent content hash inside the supplied window only
     );
   } finally {
     store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("stale sending drafts recover to send_unknown, unbind quota/dedup, and completeSend purges ical_cipher", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "nx-inbox-stale-sending-"));
+  const path = join(directory, "accounts.sqlite");
+  try {
+    // Legacy database without sending_started_at column and an ancient sending row
+    const legacy = new Database(path);
+    legacy.exec(`
+      CREATE TABLE drafts (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        mailbox_id TEXT NOT NULL,
+        recipients_to TEXT NOT NULL,
+        recipients_cc TEXT NOT NULL,
+        recipients_bcc TEXT NOT NULL,
+        subject_cipher TEXT,
+        text_cipher TEXT,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        dry_run INTEGER NOT NULL,
+        idempotency_key TEXT,
+        content_hash TEXT NOT NULL,
+        provider_message_id TEXT,
+        source TEXT,
+        expiry_notified INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    const ancientIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const futureExpiry = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    legacy
+      .prepare(
+        "INSERT INTO drafts (id, owner, mailbox_id, recipients_to, recipients_cc, recipients_bcc, status, created_at, expires_at, dry_run, content_hash) VALUES (?, ?, ?, ?, '[]', '[]', 'sending', ?, ?, 0, ?)",
+      )
+      .run("draft_legacy_crashed", "user-legacy", "box-1-SU5CT1g", '["alice@example.invalid"]', ancientIso, futureExpiry, "hash-legacy");
+    legacy.close();
+
+    // DraftStore.open() idempotently migrates sending_started_at and recovers crashed rows
+    const reopened = await DraftStore.open(path, KEY);
+    const recoveredLegacy = reopened.getDraft("user-legacy", "draft_legacy_crashed", new Date());
+    assert.equal(recoveredLegacy?.status, "send_unknown");
+    assert.equal(reopened.submissionsSince("user-legacy", new Date(Date.now() - 60 * 60 * 1000)), 0);
+
+    const t0 = new Date("2026-11-30T09:00:00.000Z");
+    const first = reopened.createDraft({
+      owner: "user-a",
+      input: { ...baseInput(), icalendar: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n" },
+      idempotencyKey: "stale-1",
+      now: t0,
+      dryRun: false,
+    });
+    const second = reopened.createDraft({
+      owner: "user-a",
+      input: { ...baseInput(), icalendar: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n" },
+      idempotencyKey: "stale-2",
+      now: t0,
+      dryRun: false,
+    });
+    assert.deepEqual(reopened.beginSend("user-a", first.draftId, t0), { kind: "begin" });
+
+    // Within STALE_SENDING_MS, still in-progress and counted toward dedup/quota
+    const tFresh = new Date(t0.getTime() + STALE_SENDING_MS);
+    assert.deepEqual(reopened.beginSend("user-a", first.draftId, tFresh), { kind: "in-progress" });
+    assert.equal(reopened.hasRecentExactDuplicate("user-a", second.draftId, t0), true);
+    assert.equal(reopened.submissionsSince("user-a", t0), 1);
+    assert.equal(reopened.submissionsSinceMailbox("a-one", t0), 1);
+
+    // Without prior recovery, queries with since > sending_started_at do not stay locked
+    const tAfterWindow = new Date(t0.getTime() + 61 * 60 * 1000);
+    assert.equal(reopened.hasRecentExactDuplicate("user-a", second.draftId, new Date(tAfterWindow.getTime() - 10 * 60 * 1000)), false);
+    assert.equal(reopened.submissionsSince("user-a", new Date(tAfterWindow.getTime() - 60 * 60 * 1000)), 0);
+    assert.equal(reopened.submissionsSinceMailbox("a-one", new Date(tAfterWindow.getTime() - 60 * 60 * 1000)), 0);
+
+    // Past STALE_SENDING_MS, beginSend recovers stale sending to send_unknown with sent_at = sending_started_at
+    const tStale = new Date(t0.getTime() + STALE_SENDING_MS + 1);
+    assert.deepEqual(reopened.beginSend("user-a", first.draftId, tStale), { kind: "send-unknown" });
+    const checkDb = new Database(path, { readonly: true });
+    const staleRow = checkDb
+      .prepare("SELECT status, sent_at, sending_started_at FROM drafts WHERE id = ?")
+      .get(first.draftId) as { status: string; sent_at: string | null; sending_started_at: string | null };
+    assert.equal(staleRow.status, "send_unknown");
+    assert.equal(staleRow.sending_started_at, t0.toISOString());
+    assert.equal(staleRow.sent_at, t0.toISOString());
+
+    // completeSend clears ical_cipher as well
+    const tWithinExpiry = new Date(t0.getTime() + 11 * 60 * 1000);
+    assert.deepEqual(reopened.beginSend("user-a", second.draftId, tWithinExpiry), { kind: "begin" });
+    reopened.completeSend("user-a", second.draftId, "smtp-ical-1", tWithinExpiry);
+    const sentSnapshot = reopened.getDraft("user-a", second.draftId, tWithinExpiry);
+    assert.equal(sentSnapshot?.icalendar, undefined);
+    const icalRow = checkDb
+      .prepare("SELECT ical_cipher FROM drafts WHERE id = ?")
+      .get(second.draftId) as { ical_cipher: string | null };
+    assert.equal(icalRow.ical_cipher, null);
+    checkDb.close();
+    reopened.close();
+  } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 });

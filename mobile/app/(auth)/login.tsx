@@ -32,11 +32,27 @@ type AuthMode = "qr" | "manual";
 export default function LoginScreen() {
   const palette = useTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ pairUrl?: string; reason?: string; add?: string; serverUrl?: string; email?: string }>();
+  const params = useLocalSearchParams<{
+    pairUrl?: string;
+    reason?: string;
+    add?: string;
+    serverUrl?: string;
+    email?: string;
+    allowInsecureLan?: string;
+  }>();
 
   const instances = useAppStore((s) => s.instances);
+  const sessionExpiredNotice = useAppStore((s) => s.sessionExpiredNotice);
+  const lastExpiredServerUrl = useAppStore((s) => s.lastExpiredServerUrl);
+  const lastExpiredAllowInsecureLan = useAppStore((s) => s.lastExpiredAllowInsecureLan);
   const registerAuthenticatedInstance = useAppStore((s) => s.registerAuthenticatedInstance);
   const setClockOffset = useAppStore((s) => s.setClockOffset);
+
+  const initialServerUrl =
+    params.serverUrl ?? (params.reason === "expired" && lastExpiredServerUrl ? lastExpiredServerUrl : "");
+  const initialAllowLan =
+    params.allowInsecureLan === "1" ||
+    (!params.serverUrl && params.reason === "expired" && lastExpiredAllowInsecureLan);
 
   const [mode, setMode] = useState<AuthMode>("qr");
   const [permission, requestPermission] = useCameraPermissions();
@@ -48,8 +64,8 @@ export default function LoginScreen() {
   const [pairSubmitting, setPairSubmitting] = useState(false);
   const [pairError, setPairError] = useState("");
 
-  const [serverInput, setServerInput] = useState(params.serverUrl ?? "");
-  const [allowInsecureLan, setAllowInsecureLan] = useState(false);
+  const [serverInput, setServerInput] = useState(initialServerUrl);
+  const [allowInsecureLan, setAllowInsecureLan] = useState(initialAllowLan);
   const [probing, setProbing] = useState(false);
   const [probed, setProbed] = useState<ProbedServerInfo | null>(null);
   const [probeError, setProbeError] = useState("");
@@ -80,11 +96,20 @@ export default function LoginScreen() {
   }, [params.pairUrl]);
 
   useEffect(() => {
-    if (params.serverUrl) {
-      setMode("manual");
-      void handleProbe(params.serverUrl, allowInsecureLan);
+    const nextLan =
+      params.allowInsecureLan === "1" ||
+      (!params.serverUrl && params.reason === "expired" && lastExpiredAllowInsecureLan);
+    const targetUrl =
+      params.serverUrl ?? (params.reason === "expired" ? lastExpiredServerUrl : null);
+    if (params.allowInsecureLan !== undefined || params.reason === "expired") {
+      setAllowInsecureLan(nextLan);
     }
-  }, [params.serverUrl]);
+    if (targetUrl) {
+      setServerInput(targetUrl);
+      setMode("manual");
+      void handleProbe(targetUrl, nextLan);
+    }
+  }, [params.serverUrl, params.allowInsecureLan, params.reason]);
 
   useEffect(() => {
     if (retryCountdown <= 0) return;
@@ -267,7 +292,7 @@ export default function LoginScreen() {
             </Text>
           </View>
 
-          {params.reason === "expired" ? (
+          {params.reason === "expired" || (params.add !== "1" && Boolean(sessionExpiredNotice)) ? (
             <View
               style={[
                 styles.noticeBanner,
@@ -276,7 +301,7 @@ export default function LoginScreen() {
             >
               <AppIcon name="warn" size={18} color={palette.warn} />
               <Text style={[styles.noticeText, { color: palette.warn }]}>
-                当前实例登录会话已失效或已被远程吊销，请重新连接实例。
+                {sessionExpiredNotice || "当前实例登录会话已失效或已被远程吊销，请重新连接实例。"}
               </Text>
             </View>
           ) : null}
@@ -637,7 +662,10 @@ export default function LoginScreen() {
                   onPress={() =>
                     router.push({
                       pathname: "/(auth)/forgot",
-                      params: { baseUrl: probed?.baseUrl ?? serverInput },
+                      params: {
+                        baseUrl: probed?.baseUrl ?? serverInput,
+                        allowInsecureLan: allowInsecureLan ? "1" : "0",
+                      },
                     })
                   }
                 >
@@ -650,7 +678,10 @@ export default function LoginScreen() {
                     onPress={() =>
                       router.push({
                         pathname: "/(auth)/signup",
-                        params: { baseUrl: probed.baseUrl },
+                        params: {
+                          baseUrl: probed.baseUrl,
+                          allowInsecureLan: allowInsecureLan ? "1" : "0",
+                        },
                       })
                     }
                   >

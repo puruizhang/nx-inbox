@@ -673,4 +673,237 @@ test("approvals, draft list, and draft detail resolve local addresses without ca
     app.close();
   }
 });
+
+test("per-user mcp direct send enables two-step MCP send for personal and named tokens while keeping guards and confirm permissions", async () => {
+  const app = await boot();
+  const mcpCall = async (token: string, method: string, params?: Record<string, unknown>) =>
+    call(app, {
+      method: "POST",
+      path: "/mcp",
+      headers: { authorization: `Bearer ${token}` },
+      body: { jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) },
+    });
+  const parseToolResult = (response: { body: { result?: { content?: Array<{ text: string }> } } }) =>
+    JSON.parse(response.body.result?.content?.[0]?.text ?? "{}");
+
+  try {
+    const cfgA = await call(app, { path: "/api/account/access-config", headers: sessionA });
+    const cfgB = await call(app, { path: "/api/account/access-config", headers: sessionB });
+    assert.equal(cfgA.body.mcpDirectSend, false);
+    assert.equal(cfgB.body.mcpDirectSend, false);
+    const tokenA = cfgA.body.accessToken as string;
+    const tokenB = cfgB.body.accessToken as string;
+
+    const namedA = await call(app, {
+      method: "POST",
+      path: "/api/account/access-tokens",
+      headers: sessionA,
+      body: { name: "MCP直发测试", profile: "draft", mailboxIds: ["a-two"] },
+    });
+    assert.equal(namedA.status, 201);
+    const namedSecretA = namedA.body.secret as string;
+
+    // Default off: neither personal nor named token sees `send`
+    const toolsOff = await mcpCall(tokenA, "tools/list");
+    assert.equal(toolsOff.body.result.tools.some((t: { name: string }) => t.name === "send"), false);
+    const sendOff = await mcpCall(tokenA, "tools/call", {
+      name: "send",
+      arguments: { draftId: "missing", confirmed: true },
+    });
+    assert.match(sendOff.body.error.message, /missing scope: send/);
+
+    // Bearer token cannot toggle setting
+    const bearerToggle = await call(app, {
+      method: "POST",
+      path: "/api/account/mcp-direct-send",
+      headers: { authorization: `Bearer ${tokenA}` },
+      body: { enabled: true },
+    });
+    assert.equal(bearerToggle.status, 403);
+    assert.equal(bearerToggle.body.error, "session_required");
+
+    // Enable dry-run first and enable user-a MCP direct send
+    await call(app, {
+      method: "POST",
+      path: "/api/account/send-policy",
+      headers: sessionA,
+      body: {
+        dryRun: true,
+        instanceAllowlist: { enabled: false, addresses: [] },
+        connections: [],
+      },
+    });
+    const enabledA = await call(app, {
+      method: "POST",
+      path: "/api/account/mcp-direct-send",
+      headers: sessionA,
+      body: { enabled: true },
+    });
+    assert.equal(enabledA.status, 200);
+    assert.equal(enabledA.body.mcpDirectSend, true);
+
+    // User A personal and named tokens see `send`; User B still does not
+    const toolsOnA = await mcpCall(tokenA, "tools/list");
+    assert.equal(toolsOnA.body.result.tools.some((t: { name: string }) => t.name === "send"), true);
+    const toolsOnNamedA = await mcpCall(namedSecretA, "tools/list");
+    assert.equal(toolsOnNamedA.body.result.tools.some((t: { name: string }) => t.name === "send"), true);
+    const toolsStillOffB = await mcpCall(tokenB, "tools/list");
+    assert.equal(toolsStillOffB.body.result.tools.some((t: { name: string }) => t.name === "send"), false);
+
+    // Dry-run guard still respected
+    const dryDraft = parseToolResult(
+      await mcpCall(tokenA, "tools/call", {
+        name: "prepare_draft",
+        arguments: draftBody(boxSend, "mcp-direct-dry-1", { to: ["bob@example.test"], text: "MCP 干跑测试正文" }),
+      }),
+    );
+    const smtpBeforeDry = smtpLog.length;
+    const drySent = parseToolResult(
+      await mcpCall(tokenA, "tools/call", {
+        name: "send",
+        arguments: { draftId: dryDraft.draftId, confirmed: true },
+      }),
+    );
+    assert.equal(drySent.dryRun, true);
+    assert.equal(drySent.sent, false);
+    assert.equal(smtpLog.length, smtpBeforeDry);
+
+    // Disable dry-run for real delivery checks
+    await call(app, {
+      method: "POST",
+      path: "/api/account/send-policy",
+      headers: sessionA,
+      body: {
+        dryRun: false,
+        instanceAllowlist: { enabled: false, addresses: [] },
+        connections: [],
+      },
+    });
+
+    // Outbound placeholder guard still blocks MCP send
+    const placeholderDraft = parseToolResult(
+      await mcpCall(tokenA, "tools/call", {
+        name: "prepare_draft",
+        arguments: draftBody(boxSend, "mcp-direct-placeholder", {
+          to: ["bob@example.test"],
+          text: "你好 {name}，请查收",
+        }),
+      }),
+    );
+    const placeholderBlocked = await mcpCall(tokenA, "tools/call", {
+      name: "send",
+      arguments: { draftId: placeholderDraft.draftId, confirmed: true },
+    });
+    assert.match(placeholderBlocked.body.error.message, /leftover_placeholder/);
+
+    // Personal token completes two-step real send
+    const smtpBeforePersonal = smtpLog.length;
+    const realDraft = parseToolResult(
+      await mcpCall(tokenA, "tools/call", {
+        name: "prepare_draft",
+        arguments: draftBody(boxSend, "mcp-direct-real-1", {
+          to: ["bob@example.test"],
+          subject: "MCP直发个人令牌",
+          text: "这是通过个人访问令牌两步发出的正式邮件",
+        }),
+      }),
+    );
+    const realSent = parseToolResult(
+      await mcpCall(tokenA, "tools/call", {
+        name: "send",
+        arguments: { draftId: realDraft.draftId, confirmed: true },
+      }),
+    );
+    assert.equal(realSent.sent, true);
+    assert.equal(smtpLog.length, smtpBeforePersonal + 1);
+
+    // Named token sends on bound mailbox, but is rejected for unbound mailbox draft
+    const smtpBeforeNamed = smtpLog.length;
+    const namedDraft = parseToolResult(
+      await mcpCall(namedSecretA, "tools/call", {
+        name: "prepare_draft",
+        arguments: draftBody(boxSend, "mcp-direct-named-1", {
+          to: ["carol@example.test"],
+          subject: "MCP直发命名令牌",
+          text: "这是通过命名令牌两步发出的正式邮件",
+        }),
+      }),
+    );
+    const namedSent = parseToolResult(
+      await mcpCall(namedSecretA, "tools/call", {
+        name: "send",
+        arguments: { draftId: namedDraft.draftId, confirmed: true },
+      }),
+    );
+    assert.equal(namedSent.sent, true);
+    assert.equal(smtpLog.length, smtpBeforeNamed + 1);
+
+    const unboundDraft = parseToolResult(
+      await mcpCall(tokenA, "tools/call", {
+        name: "prepare_draft",
+        arguments: draftBody(boxA, "mcp-direct-unbound-1", {
+          to: ["carol@example.test"],
+          text: "未绑定邮箱草稿",
+        }),
+      }),
+    );
+    const unboundRejected = await mcpCall(namedSecretA, "tools/call", {
+      name: "send",
+      arguments: { draftId: unboundDraft.draftId, confirmed: true },
+    });
+    assert.match(unboundRejected.body.error.message, /draft not found/);
+
+    // User B with only `draft` grant on a-two cannot send via MCP even after enabling own mcpDirectSend
+    await call(app, {
+      method: "POST",
+      path: "/api/account/grants",
+      headers: sessionA,
+      body: { userId: "user-b", mailboxId: "a-two", level: "draft" },
+    });
+    await call(app, {
+      method: "POST",
+      path: "/api/account/mcp-direct-send",
+      headers: sessionB,
+      body: { enabled: true },
+    });
+    const draftByB = parseToolResult(
+      await mcpCall(tokenB, "tools/call", {
+        name: "prepare_draft",
+        arguments: draftBody(boxSend, "mcp-direct-b-no-confirm", {
+          to: ["dave@example.test"],
+          text: "无确认权限的共享邮箱草稿",
+        }),
+      }),
+    );
+    const forbiddenB = await mcpCall(tokenB, "tools/call", {
+      name: "send",
+      arguments: { draftId: draftByB.draftId, confirmed: true },
+    });
+    assert.match(forbiddenB.body.error.message, /mailbox_forbidden/);
+
+    // Turning off immediately revokes `send`
+    await call(app, {
+      method: "POST",
+      path: "/api/account/mcp-direct-send",
+      headers: sessionA,
+      body: { enabled: false },
+    });
+    const toolsRevokedA = await mcpCall(tokenA, "tools/list");
+    assert.equal(toolsRevokedA.body.result.tools.some((t: { name: string }) => t.name === "send"), false);
+  } finally {
+    await call(app, {
+      method: "POST",
+      path: "/api/account/mcp-direct-send",
+      headers: sessionA,
+      body: { enabled: false },
+    }).catch(() => undefined);
+    await call(app, {
+      method: "POST",
+      path: "/api/account/mcp-direct-send",
+      headers: sessionB,
+      body: { enabled: false },
+    }).catch(() => undefined);
+    app.close();
+  }
+});
 });

@@ -24,6 +24,8 @@ function statusLabel(status: UnifiedGateQueueItem["status"]): string {
   switch (status) {
     case "sending":
       return "投递中 409";
+    case "send_unknown":
+      return "结果未知";
     case "sent":
       return "已发送";
     case "rejected":
@@ -118,7 +120,9 @@ export default function GateQueueScreen() {
     const countdownBg =
       item.status === "sending"
         ? palette.infoBg
-        : item.status !== "prepared"
+        : item.status === "send_unknown"
+          ? palette.dangerBg
+          : item.status !== "prepared"
           ? palette.surfaceMuted
           : isUrgentRed
             ? palette.dangerBg
@@ -129,7 +133,9 @@ export default function GateQueueScreen() {
     const countdownFg =
       item.status === "sending"
         ? palette.info
-        : item.status !== "prepared"
+        : item.status === "send_unknown"
+          ? palette.danger
+          : item.status !== "prepared"
           ? palette.muted
           : isUrgentRed
             ? palette.danger
@@ -164,7 +170,9 @@ export default function GateQueueScreen() {
               ? palette.dangerBorder
               : item.status === "sending"
                 ? palette.infoBorder
-                : palette.layoutBorder,
+                : item.status === "send_unknown"
+                  ? palette.dangerBorder
+                  : palette.layoutBorder,
             opacity: pressed ? 0.9 : 1,
           },
         ]}
@@ -214,21 +222,30 @@ export default function GateQueueScreen() {
               </View>
             ) : null}
 
-            {item.status === "sending" ? (
+            {item.status === "sending" || item.status === "send_unknown" ? (
               <View
                 style={[
                   styles.pill,
-                  { backgroundColor: palette.infoBg, borderColor: palette.infoBorder },
+                  item.status === "send_unknown"
+                    ? { backgroundColor: palette.dangerBg, borderColor: palette.dangerBorder }
+                    : { backgroundColor: palette.infoBg, borderColor: palette.infoBorder },
                 ]}
               >
-                <Text style={[styles.pillText, { color: palette.info }]}>409 投递锁</Text>
+                <Text
+                  style={[
+                    styles.pillText,
+                    { color: item.status === "send_unknown" ? palette.danger : palette.info },
+                  ]}
+                >
+                  {item.status === "send_unknown" ? "409 结果未知" : "409 投递锁"}
+                </Text>
               </View>
             ) : null}
           </View>
 
           <View style={[styles.countdownChip, { backgroundColor: countdownBg }]}>
             <AppIcon
-              name={item.status === "sending" ? "lock" : "clock"}
+              name={item.status === "sending" || item.status === "send_unknown" ? "lock" : "clock"}
               size={12}
               color={countdownFg}
             />

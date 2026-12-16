@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, downloadFile, formatBytes, protocolLabel, type Mailbox } from "../api";
 import { createIdempotencyKey } from "../idempotency";
@@ -7,12 +7,15 @@ const route = useRoute();
 const router = useRouter();
 const mailboxes = ref<Mailbox[]>([]);
 const mailboxId = ref("");
+const replyToMessageId = ref("");
+const replyToMailboxId = ref("");
 const to = ref("");
 const cc = ref("");
 const bcc = ref("");
 const subject = ref("");
 const text = ref("");
 const error = ref("");
+const forwardWarning = ref("");
 const loading = ref(false);
 const files = ref<Array<{ name: string; contentType: string; size: number; contentBase64: string }>>([]);
 const totalSize = computed(() => files.value.reduce((sum, file) => sum + file.size, 0));
@@ -28,6 +31,14 @@ const senders = computed(() => {
   }
   return rows;
 });
+const activeSender = computed(
+  () => senders.value.find((box) => box.id === mailboxId.value) ?? null,
+);
+const useSignature = ref(true);
+function syncSignatureDefault() {
+  useSignature.value = activeSender.value?.signatureEnabled !== false;
+}
+watch(mailboxId, syncSignatureDefault);
 function addresses(value: string) {
   return value
     .split(/[;,，；]+/)
@@ -75,6 +86,13 @@ function senderFor(folderId: string): string {
   const key = folder.connectionId || folder.address || folder.id;
   return senders.value.find((box) => (box.connectionId || box.address || box.id) === key)?.id ?? "";
 }
+function sameConnection(leftId: string, rightId: string): boolean {
+  if (!leftId || !rightId) return false;
+  if (leftId === rightId) return true;
+  const leftSender = senderFor(leftId);
+  const rightSender = senderFor(rightId);
+  return Boolean(leftSender && rightSender && leftSender === rightSender);
+}
 onMounted(async () => {
   mailboxId.value = String(
     route.query.mailboxId ?? localStorage.getItem("nx-inbox-mailbox") ?? "",
@@ -86,11 +104,14 @@ onMounted(async () => {
     sessionStorage.removeItem("nx-inbox-reply");
     const values = JSON.parse(reply) as {
       mailboxId: string;
+      replyToMessageId?: string;
       to: string;
       subject: string;
       quote: string;
     };
     mailboxId.value = values.mailboxId;
+    replyToMessageId.value = values.replyToMessageId ?? "";
+    replyToMailboxId.value = values.mailboxId ?? "";
     to.value = values.to;
     subject.value = values.subject;
     text.value = `\n\n----- 原邮件 -----\n${values.quote}`;
@@ -103,14 +124,28 @@ onMounted(async () => {
       messageId: string;
       subject: string;
       quote: string;
-      attachments: Array<{ index?: number; name: string; contentType: string; size: number; downloadable?: boolean }>;
+      skippedInfected?: string[];
+      attachments: Array<{
+        index?: number;
+        name: string;
+        contentType: string;
+        size: number;
+        downloadable?: boolean;
+        scan?: { status?: string };
+      }>;
     };
     mailboxId.value = values.mailboxId;
     subject.value = values.subject;
     text.value = `\n\n----- 转发原文 -----\n${values.quote}`;
+    const excludedInfected = [...(values.skippedInfected ?? [])];
+    const warnings: string[] = [];
     for (const file of values.attachments ?? []) {
+      if (file.scan?.status === "infected") {
+        if (!excludedInfected.includes(file.name)) excludedInfected.push(file.name);
+        continue;
+      }
       if (file.downloadable === false || file.index === undefined) {
-        error.value = `附件「${file.name}」超过上限，未加入转发草稿`;
+        warnings.push(`附件「${file.name}」超过上限，未加入转发草稿`);
         continue;
       }
       try {
@@ -131,8 +166,19 @@ onMounted(async () => {
           contentBase64,
         });
       } catch (exception) {
-        error.value = (exception as Error).message;
+        const ex = exception as Error & { status?: number; payload?: { error?: string } };
+        if (ex.status === 403 && ex.payload?.error === "infected_attachment") {
+          if (!excludedInfected.includes(file.name)) excludedInfected.push(file.name);
+        } else {
+          warnings.push(ex.message);
+        }
       }
+    }
+    if (excludedInfected.length) {
+      warnings.unshift(`已自动排除检测到恶意软件的附件：${excludedInfected.join("、")}`);
+    }
+    if (warnings.length) {
+      forwardWarning.value = warnings.join("；");
     }
   }
   try {
@@ -140,6 +186,7 @@ onMounted(async () => {
       await api<{ mailboxes: Mailbox[] }>("/api/mail/mailboxes")
     ).mailboxes;
     mailboxId.value = senderFor(mailboxId.value) || senders.value[0]?.id || "";
+    syncSignatureDefault();
   } catch (exception) {
     error.value = (exception as Error).message;
   }
@@ -149,6 +196,9 @@ async function prepare() {
   loading.value = true;
   try {
     const idempotencyKey = createIdempotencyKey();
+    const keepReply = Boolean(
+      replyToMessageId.value && sameConnection(mailboxId.value, replyToMailboxId.value),
+    );
     const value = await api<{ draftId: string }>("/api/mail/drafts", {
       method: "POST",
       headers: { "Idempotency-Key": idempotencyKey },
@@ -159,6 +209,13 @@ async function prepare() {
         bcc: addresses(bcc.value),
         subject: subject.value,
         text: text.value,
+        includeSignature: useSignature.value,
+        ...(keepReply
+          ? {
+              replyToMessageId: replyToMessageId.value,
+              ...(replyToMailboxId.value ? { replyToMailboxId: replyToMailboxId.value } : {}),
+            }
+          : {}),
         attachments: files.value.map((file) => ({
           name: file.name,
           contentType: file.contentType,
@@ -181,6 +238,7 @@ async function prepare() {
       <p>生成后需人工核对服务端快照，再单独确认。确认页不能再改附件。</p>
     </div>
   </div>
+  <p v-if="forwardWarning" class="error" role="alert">{{ forwardWarning }}</p>
   <form class="compose" @submit.prevent="prepare">
     <label
       >发件邮箱<select v-model="mailboxId" required>
@@ -205,6 +263,19 @@ async function prepare() {
         </li>
       </ul>
     </label>
+    <div v-if="activeSender?.signature" class="signature-field">
+      <div class="signature-field-head">
+        <label class="signature-toggle">
+          <input v-model="useSignature" type="checkbox" />
+          <span>附加本邮箱签名（回复时置于本次正文末尾）</span>
+        </label>
+        <router-link class="signature-config-link" to="/settings/mailboxes">配置签名</router-link>
+      </div>
+      <pre v-if="useSignature" class="signature-preview">{{ activeSender.signature }}</pre>
+    </div>
+    <div v-else-if="activeSender" class="signature-field signature-empty">
+      <span class="muted">当前邮箱未配置签名 · <router-link to="/settings/mailboxes">为当前邮箱配置签名</router-link></span>
+    </div>
     <p v-if="error" class="error">{{ error }}</p>
     <button class="primary" :disabled="loading">
       {{ loading ? "正在生成…" : "生成草稿" }}

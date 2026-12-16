@@ -17,18 +17,22 @@ import {
   upsertInstance,
   type ServerInstanceRecord,
 } from "@/db/sqlite";
+import { purgeCachedAttachments } from "@/mail/mail-utils";
 import type { ThemeMode } from "@/theme/tokens";
 import {
   DEFAULT_PUSH_EVENTS,
   DEFAULT_QUIET_HOURS,
-  parsePushEventsJson,
-  parseQuietHoursJson,
+  resolveInstancePushPreferences,
+  scopedPushPrefKey,
   type MobilePushEventName,
   type PushMode,
+  type PushPrefKey,
   type PushQuietHoursConfig,
 } from "@/push/push-utils";
 import type { SseConnectionStatus } from "@/push/sse-client";
 import { draftGateReducer } from "./gate-machine";
+import { purgeInstanceQueries, purgeSensitiveMemoryCaches } from "./query-client";
+import { performInstanceSessionCleanup } from "./session-cleanup";
 
 export type PushChannel = PushMode;
 
@@ -83,6 +87,16 @@ export interface RegisterInstanceInput {
   allowInsecureLan: boolean;
 }
 
+const expiringInstanceLocks = new Map<InstanceId, Promise<void>>();
+
+async function persistScopedPushPreference(
+  instanceId: InstanceId | null,
+  key: PushPrefKey,
+  value: string,
+): Promise<void> {
+  await setPreference(instanceId ? scopedPushPrefKey(key, instanceId) : key, value);
+}
+
 interface AppStoreState {
   hydrated: boolean;
   instances: ServerInstanceRecord[];
@@ -100,11 +114,16 @@ interface AppStoreState {
   composeHandoff: ComposeDraftHandoff | null;
   clockOffsetByInstance: Record<string, number>;
   sessionExpiredInstanceId: InstanceId | null;
+  sessionExpiredNotice: string | null;
+  lastExpiredServerUrl: string | null;
+  lastExpiredAllowInsecureLan: boolean;
 
   hydrate: () => Promise<void>;
   registerAuthenticatedInstance: (input: RegisterInstanceInput) => Promise<ServerInstanceRecord>;
   switchInstance: (instanceId: InstanceId) => Promise<void>;
   logoutInstance: (instanceId: InstanceId) => Promise<void>;
+  expireInstanceSession: (instanceId: InstanceId) => Promise<void>;
+  updateInstanceSession: (instanceId: InstanceId, sessionId: SessionId, tokenExpiresAt: number) => void;
   setThemeMode: (mode: ThemeMode) => Promise<void>;
   setBiometricGateEnabled: (enabled: boolean) => Promise<void>;
   setZeroBodyOnly: (enabled: boolean) => Promise<void>;
@@ -121,6 +140,7 @@ interface AppStoreState {
   setClockOffset: (instanceId: InstanceId, offsetMs: number) => void;
   markSessionExpired: (instanceId: InstanceId) => void;
   clearSessionExpired: () => void;
+  clearSessionExpiredNotice: () => void;
 }
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
@@ -140,6 +160,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   composeHandoff: null,
   clockOffsetByInstance: {},
   sessionExpiredInstanceId: null,
+  sessionExpiredNotice: null,
+  lastExpiredServerUrl: null,
+  lastExpiredAllowInsecureLan: false,
 
   async hydrate() {
     const [instances, prefs] = await Promise.all([listInstances(), getAllPreferences()]);
@@ -162,17 +185,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const themeMode: ThemeMode =
       themePref === "light" || themePref === "dark" || themePref === "system" ? themePref : "system";
     const biometricGateEnabled = prefs.biometricGateEnabled !== "0";
-    const zeroBodyOnly = prefs.zeroBodyOnly !== "0";
-    const pushPref = prefs.pushChannel;
-    const pushChannel: PushChannel =
-      pushPref === "unifiedpush"
-        ? "unifiedpush"
-        : pushPref === "sse_only" || pushPref === "foreground_sse"
-          ? "sse_only"
-          : "relay";
-    const unifiedPushEndpoint = prefs.unifiedPushEndpoint ?? "";
-    const pushEvents = parsePushEventsJson(prefs.pushEvents);
-    const quietHours = parseQuietHoursJson(prefs.quietHours);
+
+    const pushResolved = resolveInstancePushPreferences(prefs, active);
+    if (active && (pushResolved.migratedEntries.length > 0 || pushResolved.legacyKeysToClear.length > 0)) {
+      for (const entry of pushResolved.migratedEntries) {
+        await setPreference(entry.key, entry.value);
+      }
+      for (const legacyKey of pushResolved.legacyKeysToClear) {
+        await setPreference(legacyKey, null);
+      }
+    }
 
     set({
       hydrated: true,
@@ -180,11 +202,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       activeInstanceId: active,
       themeMode,
       biometricGateEnabled,
-      zeroBodyOnly,
-      pushChannel,
-      unifiedPushEndpoint,
-      pushEvents,
-      quietHours,
+      zeroBodyOnly: pushResolved.values.zeroBodyOnly,
+      pushChannel: pushResolved.values.pushChannel,
+      unifiedPushEndpoint: pushResolved.values.unifiedPushEndpoint,
+      pushEvents: pushResolved.values.pushEvents,
+      quietHours: pushResolved.values.quietHours,
     });
   },
 
@@ -215,15 +237,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await setSessionToken(id, input.sessionToken);
     await upsertInstance(record);
     await setPreference("activeInstanceId", id);
+    purgeSensitiveMemoryCaches();
 
-    const instances = await listInstances();
+    const [instances, prefs] = await Promise.all([listInstances(), getAllPreferences()]);
+    const pushResolved = resolveInstancePushPreferences(prefs, id);
     set({
       instances,
       activeInstanceId: id,
+      zeroBodyOnly: pushResolved.values.zeroBodyOnly,
+      pushChannel: pushResolved.values.pushChannel,
+      unifiedPushEndpoint: pushResolved.values.unifiedPushEndpoint,
+      pushEvents: pushResolved.values.pushEvents,
+      quietHours: pushResolved.values.quietHours,
       selectedConnectionId: null,
       selectedMailboxId: null,
       composeHandoff: null,
       sessionExpiredInstanceId: null,
+      sessionExpiredNotice: null,
+      lastExpiredServerUrl: null,
+      lastExpiredAllowInsecureLan: false,
     });
     return record;
   },
@@ -231,9 +263,17 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   async switchInstance(instanceId) {
     const target = get().instances.find((item) => item.id === instanceId);
     if (!target) return;
+    purgeSensitiveMemoryCaches();
     await setPreference("activeInstanceId", instanceId);
+    const prefs = await getAllPreferences();
+    const pushResolved = resolveInstancePushPreferences(prefs, instanceId);
     set({
       activeInstanceId: instanceId,
+      zeroBodyOnly: pushResolved.values.zeroBodyOnly,
+      pushChannel: pushResolved.values.pushChannel,
+      unifiedPushEndpoint: pushResolved.values.unifiedPushEndpoint,
+      pushEvents: pushResolved.values.pushEvents,
+      quietHours: pushResolved.values.quietHours,
       selectedConnectionId: null,
       selectedMailboxId: null,
       composeHandoff: null,
@@ -242,30 +282,102 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   async logoutInstance(instanceId) {
-    await mobileAuthApi.logout(instanceId);
-    await deleteSessionToken(instanceId);
-    await deleteInstanceCascade(instanceId);
+    const result = await performInstanceSessionCleanup(
+      instanceId,
+      {
+        instances: get().instances,
+        activeInstanceId: get().activeInstanceId,
+        clockOffsetByInstance: get().clockOffsetByInstance,
+        currentSessionExpiredInstanceId: get().sessionExpiredInstanceId,
+        revokeRemoteLogout: (id) => mobileAuthApi.logout(id),
+        deleteSessionToken,
+        deleteInstanceCascade,
+        purgeSensitiveMemoryCaches,
+        purgeInstanceQueries,
+        purgeCachedAttachments,
+        listInstances,
+        getAllPreferences,
+        setActiveInstancePreference: (nextId) => setPreference("activeInstanceId", nextId),
+      },
+      "logout",
+    );
 
-    const instances = await listInstances();
-    const currentActive = get().activeInstanceId;
-    const nextActive =
-      currentActive === instanceId ? (instances[0]?.id ?? null) : currentActive;
-    await setPreference("activeInstanceId", nextActive);
+    set({
+      instances: result.instances,
+      activeInstanceId: result.activeInstanceId,
+      ...(result.pushPreferences ?? {}),
+      selectedConnectionId: null,
+      selectedMailboxId: null,
+      composeHandoff: null,
+      clockOffsetByInstance: result.clockOffsetByInstance,
+      sessionExpiredInstanceId: result.sessionExpiredInstanceId,
+    });
+  },
 
-    set((state) => {
-      const nextOffsets = { ...state.clockOffsetByInstance };
-      delete nextOffsets[instanceId];
-      return {
-        instances,
-        activeInstanceId: nextActive,
+  async expireInstanceSession(instanceId) {
+    const existingLock = expiringInstanceLocks.get(instanceId);
+    if (existingLock) {
+      await existingLock;
+      return;
+    }
+
+    const task = (async () => {
+      const result = await performInstanceSessionCleanup(
+        instanceId,
+        {
+          instances: get().instances,
+          activeInstanceId: get().activeInstanceId,
+          clockOffsetByInstance: get().clockOffsetByInstance,
+          currentSessionExpiredInstanceId: get().sessionExpiredInstanceId,
+          deleteSessionToken,
+          deleteInstanceCascade,
+          purgeSensitiveMemoryCaches,
+          purgeInstanceQueries,
+          purgeCachedAttachments,
+          listInstances,
+          getAllPreferences,
+          setActiveInstancePreference: (nextId) => setPreference("activeInstanceId", nextId),
+        },
+        "expired",
+      );
+
+      set({
+        instances: result.instances,
+        activeInstanceId: result.activeInstanceId,
+        ...(result.pushPreferences ?? {}),
         selectedConnectionId: null,
         selectedMailboxId: null,
         composeHandoff: null,
-        clockOffsetByInstance: nextOffsets,
-        sessionExpiredInstanceId:
-          state.sessionExpiredInstanceId === instanceId ? null : state.sessionExpiredInstanceId,
-      };
+        clockOffsetByInstance: result.clockOffsetByInstance,
+        sessionExpiredInstanceId: result.sessionExpiredInstanceId,
+        ...(result.sessionExpiredNotice !== undefined
+          ? { sessionExpiredNotice: result.sessionExpiredNotice }
+          : {}),
+        ...(result.lastExpiredServerUrl !== undefined
+          ? { lastExpiredServerUrl: result.lastExpiredServerUrl }
+          : {}),
+        ...(result.lastExpiredAllowInsecureLan !== undefined
+          ? { lastExpiredAllowInsecureLan: result.lastExpiredAllowInsecureLan }
+          : {}),
+      });
+    })().finally(() => {
+      if (expiringInstanceLocks.get(instanceId) === task) {
+        expiringInstanceLocks.delete(instanceId);
+      }
     });
+
+    expiringInstanceLocks.set(instanceId, task);
+    await task;
+  },
+
+  updateInstanceSession(instanceId, sessionId, tokenExpiresAt) {
+    set((state) => ({
+      instances: state.instances.map((item) =>
+        item.id === instanceId
+          ? { ...item, sessionId, tokenExpiresAt, updatedAt: new Date().toISOString() }
+          : item,
+      ),
+    }));
   },
 
   async setThemeMode(mode) {
@@ -279,27 +391,35 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   async setZeroBodyOnly(enabled) {
-    await setPreference("zeroBodyOnly", enabled ? "1" : "0");
+    await persistScopedPushPreference(get().activeInstanceId, "zeroBodyOnly", enabled ? "1" : "0");
     set({ zeroBodyOnly: enabled });
   },
 
   async setPushChannel(channel) {
-    await setPreference("pushChannel", channel);
+    await persistScopedPushPreference(get().activeInstanceId, "pushChannel", channel);
     set({ pushChannel: channel });
   },
 
   async setUnifiedPushEndpoint(endpoint) {
-    await setPreference("unifiedPushEndpoint", endpoint);
+    await persistScopedPushPreference(get().activeInstanceId, "unifiedPushEndpoint", endpoint);
     set({ unifiedPushEndpoint: endpoint });
   },
 
   async setPushEvents(events) {
-    await setPreference("pushEvents", JSON.stringify(events));
+    await persistScopedPushPreference(
+      get().activeInstanceId,
+      "pushEvents",
+      JSON.stringify(events),
+    );
     set({ pushEvents: events });
   },
 
   async setQuietHours(quietHours) {
-    await setPreference("quietHours", JSON.stringify(quietHours));
+    await persistScopedPushPreference(
+      get().activeInstanceId,
+      "quietHours",
+      JSON.stringify(quietHours),
+    );
     set({ quietHours });
   },
 
@@ -341,15 +461,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   markSessionExpired(instanceId) {
-    set((state) => ({
-      composeHandoff: null,
-      sessionExpiredInstanceId:
-        state.activeInstanceId === instanceId ? instanceId : state.sessionExpiredInstanceId,
-    }));
+    void get().expireInstanceSession(instanceId);
   },
 
   clearSessionExpired() {
     set({ sessionExpiredInstanceId: null });
+  },
+
+  clearSessionExpiredNotice() {
+    set({
+      sessionExpiredNotice: null,
+      lastExpiredServerUrl: null,
+      lastExpiredAllowInsecureLan: false,
+    });
   },
 }));
 

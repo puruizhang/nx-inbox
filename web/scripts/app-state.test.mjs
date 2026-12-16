@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { encodeQrMatrix, renderQrSvg } from "../src/qr.ts";
 
 const source = await readFile(new URL("../src/App.vue", import.meta.url), "utf8");
 const mailboxesPage = await readFile(new URL("../src/pages/Mailboxes.vue", import.meta.url), "utf8");
@@ -88,11 +89,12 @@ test("the connect wizard collects optional SMTP settings for the connection", ()
   assert.doesNotMatch(connectPage, /SMTP 密码/);
 });
 
-test("the admin page is a self-scoped read-only audit list", () => {
+test("the admin page is a read-only audit list supporting operator filter", () => {
   assert.doesNotMatch(adminPage, /管理功能暂未开放/);
   assert.match(adminPage, /本页不做用户管理/);
   assert.match(adminPage, /不展示正文、主题、令牌、密码/);
-  assert.match(adminPage, /普通用户只能看到自己的记录/);
+  assert.doesNotMatch(adminPage, /普通用户只能看到自己的记录|留空则看自己的记录|这里只列出你自己的操作/);
+  assert.match(adminPage, /成员邮箱或操作者 ID/);
   assert.match(adminPage, /\/api\/audit/);
   for (const field of ["时间", "动作", "工具", "操作者", "邮箱 id", "草稿 id", "原因码"]) {
     assert.match(adminPage, new RegExp(field));
@@ -106,6 +108,8 @@ test("the admin page is a self-scoped read-only audit list", () => {
   assert.match(source, />使用说明</);
   assert.match(source, /to="\/settings\/webhooks"/);
   assert.match(source, />Webhook</);
+  assert.match(source, /to="\/settings\/devices"/);
+  assert.match(source, />移动设备</);
 });
 
 test("search, read, compose and confirm pages follow the mail capability copy", () => {
@@ -198,4 +202,157 @@ test("narrow-screen layout uses a collapsible drawer, bottom nav, card tables, a
   assert.match(mobileMedia, /\.app-shell:has\(\.sidebar\.open\)\s+\.mobile-bottom-nav\s*\{[^}]*pointer-events:\s*none;/);
   assert.match(mobileMedia, /\.gate-confirm-dock\.is-prepared\s*\{[^}]*border-radius:\s*14px;/);
   assert.match(mobileMedia, /\.gate-confirm-dock\.is-prepared\s+\.actions\s*>\s*:is\(button,\s*a\)\s*\{[^}]*min-height:\s*44px;/);
+});
+
+test("mailbox settings configure per-connection signatures and compose sends includeSignature", () => {
+  assert.match(mailboxesPage, /class="mailbox-entry"/);
+  assert.match(mailboxesPage, /class="mailbox-signature-panel"/);
+  assert.match(mailboxesPage, /配置签名/);
+  assert.match(mailboxesPage, /编辑签名/);
+  assert.match(mailboxesPage, /签名（已关闭）/);
+  assert.match(mailboxesPage, /默认附加到本邮箱草稿（回复时位于本次正文末尾）/);
+  assert.match(mailboxesPage, /maxlength="2000"/);
+  assert.match(
+    mailboxesPage,
+    /\/api\/account\/mailboxes\/\$\{encodeURIComponent\(box\.id\)\}\/signature/,
+  );
+  assert.match(
+    mailboxesPage,
+    /signature:\s*signatureDraft\.value,\s*enabled:\s*signatureEnabled\.value/,
+  );
+
+  assert.match(composePage, /const activeSender = computed\(/);
+  assert.match(composePage, /const useSignature = ref\(true\)/);
+  assert.match(composePage, /watch\(mailboxId,/);
+  assert.match(composePage, /activeSender\.value\?\.signatureEnabled !== false/);
+  assert.match(composePage, /附加本邮箱签名（回复时置于本次正文末尾）/);
+  assert.match(composePage, /<pre v-if="useSignature" class="signature-preview">/);
+  assert.match(composePage, /to="\/settings\/mailboxes">配置签名<\/router-link>/);
+  assert.match(composePage, /to="\/settings\/mailboxes">为当前邮箱配置签名<\/router-link>/);
+  assert.match(composePage, /includeSignature:\s*useSignature\.value/);
+  assert.doesNotMatch(composePage, /text:\s*[^,\n]*signature/);
+
+  assert.match(styles, /\.mailbox-entry\s*\{/);
+  assert.match(styles, /\.mailbox-signature-panel\s*\{/);
+  assert.match(styles, /\.signature-field\s*\{/);
+  assert.match(styles, /\.signature-preview\s*\{/);
+});
+
+test("encodeQrMatrix generates valid finder patterns, timing patterns, and SVG for a 140-char pairing URI", () => {
+  const pairingUri =
+    "nxinbox://pair?server=https%3A%2F%2Fmail.acme.example%2Fnx-inbox&code=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdEfGhIjKlMnOpQrStUvWxYz0123456";
+  assert.ok(pairingUri.length >= 135 && pairingUri.length <= 150, `unexpected URI len ${pairingUri.length}`);
+
+  const matrix = encodeQrMatrix(pairingUri, "M");
+  const size = matrix.length;
+  assert.ok(size >= 21 && (size - 17) % 4 === 0, `invalid QR matrix size ${size}`);
+  for (const row of matrix) {
+    assert.equal(row.length, size);
+  }
+
+  for (const [topRow, leftCol] of [
+    [0, 0],
+    [0, size - 7],
+    [size - 7, 0],
+  ]) {
+    for (let dr = 0; dr < 7; dr += 1) {
+      for (let dc = 0; dc < 7; dc += 1) {
+        const dist = Math.max(Math.abs(dr - 3), Math.abs(dc - 3));
+        assert.equal(
+          matrix[topRow + dr][leftCol + dc],
+          dist !== 2,
+          `invalid finder module at (${topRow + dr}, ${leftCol + dc})`,
+        );
+      }
+    }
+  }
+
+  for (let i = 8; i < size - 8; i += 1) {
+    assert.equal(matrix[6][i], i % 2 === 0, `invalid horizontal timing module at col ${i}`);
+    assert.equal(matrix[i][6], i % 2 === 0, `invalid vertical timing module at row ${i}`);
+  }
+  assert.equal(matrix[size - 8][8], true, "dark module must be true");
+
+  // Verify ISO/IEC 18004 MSB-first format information placement matches both copies.
+  const copy1 = [];
+  for (let i = 0; i <= 5; i += 1) copy1.push(matrix[8][i] ? 1 : 0);
+  copy1.push(matrix[8][7] ? 1 : 0, matrix[8][8] ? 1 : 0, matrix[7][8] ? 1 : 0);
+  for (let i = 5; i >= 0; i -= 1) copy1.push(matrix[i][8] ? 1 : 0);
+  const copy2 = [];
+  for (let i = 0; i < 7; i += 1) copy2.push(matrix[size - 1 - i][8] ? 1 : 0);
+  for (let i = 8; i >= 1; i -= 1) copy2.push(matrix[8][size - i] ? 1 : 0);
+  assert.deepEqual(copy1, copy2, "format info copies must match bit-for-bit");
+  const formatVal = copy1.reduce((acc, bit) => (acc << 1) | bit, 0) ^ 0x5412;
+  assert.equal((formatVal >>> 13) & 0b11, 0b00, "ECC M indicator bits must sit in MSB positions 14..13");
+  let rem = formatVal;
+  for (let shift = 4; shift >= 0; shift -= 1) {
+    if (rem & (1 << (shift + 10))) rem ^= 0x537 << shift;
+  }
+  assert.equal(rem, 0, "format info BCH(15,5) remainder must be 0");
+
+  const svg = renderQrSvg(pairingUri, { ecc: "M" });
+  assert.match(svg, /^<svg\b[^>]*>/);
+  assert.match(svg, /<\/svg>$/);
+  assert.match(svg, /<path\b[^>]*\bd="M/);
+
+  const longPayload = `nxinbox://pair?server=https%3A%2F%2Fmail.acme.example%2Fnx-inbox&code=${"x".repeat(190)}`;
+  assert.ok(new TextEncoder().encode(longPayload).length > 250);
+  const longMatrix = encodeQrMatrix(longPayload, "M");
+  assert.ok(longMatrix.length >= 61);
+  assert.ok(renderQrSvg(longPayload, { ecc: "L" }).includes("<path "));
+});
+
+test("devices page, 401-only auth errors, infected attachment guards, draft gate sync, and pagination fixes are wired", async () => {
+  const apiSource = await readFile(new URL("../src/api.ts", import.meta.url), "utf8");
+  const mainSource = await readFile(new URL("../src/main.ts", import.meta.url), "utf8");
+  const devicesPage = await readFile(new URL("../src/pages/Devices.vue", import.meta.url), "utf8");
+  const approvalsPage = await readFile(new URL("../src/pages/Approvals.vue", import.meta.url), "utf8");
+  const verifyPage = await readFile(new URL("../src/pages/Verify.vue", import.meta.url), "utf8");
+  const forgotPage = await readFile(new URL("../src/pages/Forgot.vue", import.meta.url), "utf8");
+  const signupPage = await readFile(new URL("../src/pages/Signup.vue", import.meta.url), "utf8");
+  const mailboxesWebhooks = await readFile(new URL("../src/pages/Webhooks.vue", import.meta.url), "utf8");
+  const messageTable = await readFile(new URL("../src/components/MessageTable.vue", import.meta.url), "utf8");
+
+  assert.match(devicesPage, /\/api\/auth\/mobile\/pair/);
+  assert.match(devicesPage, /\/api\/account\/sessions/);
+  assert.match(devicesPage, /renderQrSvg/);
+  assert.doesNotMatch(devicesPage, /https?:\/\//);
+
+  assert.doesNotMatch(apiSource, /nx-inbox-read-token|nx-inbox-send-token/);
+  assert.match(apiSource, /if \(res\.status === 401\)/);
+  assert.doesNotMatch(apiSource, /res\.status === 401 \|\| res\.status === 403/);
+  assert.match(source, /authError\.value = \(e as \{ status\?: number \}\)\.status === 401/);
+  assert.match(source, /nx-inbox-connections-changed/);
+
+  assert.match(readPage, /已拦截：检测到恶意软件，禁止下载/);
+  assert.match(readPage, /infected_attachment/);
+  assert.match(readPage, /file\.scan\?\.status !== "infected"/);
+  assert.match(composePage, /infected_attachment/);
+
+  assert.match(draftGatePage, /canConfirm/);
+  assert.match(draftGatePage, /你没有该邮箱的发信确认权限，请等待具备确认权限的审批人审核发送。/);
+  assert.match(draftGatePage, /ex\.status === 409 \|\| code === "draft_not_sendable"/);
+  assert.match(draftGatePage, /llm_off_topic/);
+  assert.match(draftGatePage, /llm_review_unavailable/);
+  assert.match(draftGatePage, /recipient_not_allowlisted/);
+  assert.match(draftGatePage, /infected_attachment/);
+  assert.doesNotMatch(draftGatePage, /catch\s*\{\s*\}/);
+  assert.match(approvalsPage, /send_unknown:\s*"结果未知"/);
+  assert.match(styles, /\.status-badge\.is-send_unknown\s*\{/);
+
+  assert.match(verifyPage, /\/api\/auth\/verify\/resend/);
+  assert.match(verifyPage, /v-if="testCode"/);
+  assert.match(forgotPage, /v-if="testCode"/);
+  assert.match(signupPage, /catch\s*\(/);
+
+  assert.match(connectPage, /nx-inbox-connections-changed/);
+  assert.match(mailboxesPage, /nx-inbox-connections-changed/);
+  assert.match(tokensPage, /mailboxResult\.shared/);
+  assert.doesNotMatch(tokensPage, /\/api\/mail\/mailboxes/);
+  assert.match(mailboxesWebhooks, /mailboxResult\.shared/);
+  assert.doesNotMatch(mailboxesWebhooks, /\/api\/mail\/mailboxes/);
+  assert.match(mainSource, /window\.location\.assign\(publicUrl\(to\.fullPath\)\)/);
+  assert.match(messageTable, /encodeURIComponent\(message\.mailboxId\)/);
+  assert.match(searchPage, /nextCursor/);
+  assert.match(searchPage, /加载更多/);
 });

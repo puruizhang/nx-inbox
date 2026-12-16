@@ -13,7 +13,8 @@
 | `config.example.yaml` | 复制为 `config.yaml`，`chmod 600`；无明文密钥 |
 | `stub-api/` | 骨架期参考实现；**不是镜像构建目标** |
 | `operations.md` | 备份/恢复与 TLS 反代运维说明 |
-| `backup.sh` / `restore.sh` | SQLite 在线备份与恢复脚本 |
+| `push-relay.md` | 移动端零正文推送与自建中继说明 |
+| `backup.sh` / `restore.sh` | SQLite 在线备份与校验恢复脚本（已打包至镜像 `/app/deploy/`） |
 | `mcp-api.md` | MCP 工具、REST 路径与 scope 矩阵参考 |
 | `mail-providers.md` | QQ / 163 / 企业邮连接样例 |
 
@@ -23,7 +24,10 @@
 cd deploy
 cp .env.example .env && cp config.example.yaml config.yaml
 chmod 600 .env config.yaml
-# 生成令牌后写入 .env
+# 首次启动前务必生成并填入 .env：
+#   1) NX_INBOX_API_TOKEN / NX_INBOX_SEND_TOKEN（两个必须不同的随机值）
+#   2) NX_INBOX_CREDENTIALS_KEY（必填 32 字节密钥，用于加密邮箱凭据、草稿正文、Webhook 与推送订阅）
+# 生成 32 字节随机十六进制密钥：
 # openssl rand -hex 32
 docker compose up -d --build
 curl -sS http://127.0.0.1:18000/health
@@ -34,6 +38,7 @@ docker compose ps
 
 ## 密钥约定
 
+- **首次启动前必须配置 `NX_INBOX_CREDENTIALS_KEY`**（`openssl rand -hex 32` 生成 64 位十六进制或 32 字节 base64）；缺少该密钥时，用户个人访问令牌、自连邮箱凭据、草稿存储、Webhook 与移动端推送均无法使用
 - IMAP/SMTP/OAuth/API token **只**在 `.env` 或客户密钥管理
 - 真实 IMAP 使用 `NX_INBOX_IMAP_HOST` / `NX_INBOX_IMAP_USER` / `NX_INBOX_IMAP_PASS`（兼容无前缀别名），通过 Compose `env_file` 注入；用户自连邮箱可另存 SMTP 配置；生产/预发环境由运维挂载，开发机不提交 `.env`
 - `config.yaml` 只做启动守卫引用 env 名与 scope；只读挂载进容器，明文机密会让启动失败

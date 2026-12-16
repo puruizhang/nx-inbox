@@ -11,7 +11,8 @@ export interface VirusScanner {
   scan(bytes: Buffer): Promise<AttachmentScan>;
 }
 
-const MAX_SCAN_BYTES = 8 * 1024 * 1024;
+const MAX_SCAN_BYTES = 10 * 1024 * 1024;
+const MAX_CLAMD_RESPONSE_BYTES = 8 * 1024;
 
 export class ClamAvScanner implements VirusScanner {
   readonly engine = "clamav";
@@ -38,12 +39,20 @@ export class ClamAvScanner implements VirusScanner {
         socket.destroy();
         finish({ status: "unavailable", engine: this.engine });
       }, this.timeoutMs);
+      let responseBytes = 0;
       let response = "";
       socket.on("error", () => {
         clearTimeout(timer);
         finish({ status: "unavailable", engine: this.engine });
       });
       socket.on("data", (chunk) => {
+        responseBytes += chunk.length;
+        if (responseBytes > MAX_CLAMD_RESPONSE_BYTES) {
+          clearTimeout(timer);
+          socket.destroy();
+          finish({ status: "unavailable", engine: this.engine, signature: "response_too_large" });
+          return;
+        }
         response += chunk.toString("utf8");
       });
       socket.on("end", () => {

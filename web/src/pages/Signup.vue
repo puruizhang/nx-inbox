@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { api } from "../api";
 import AppIcon from "../components/AppIcon.vue";
@@ -13,23 +13,36 @@ const showPassword = ref(false);
 const terms = ref(false);
 const error = ref("");
 const enabled = ref(true);
-api<{ enabled: boolean }>("/api/auth/status").then((r) => (enabled.value = r.enabled));
+const busy = ref(false);
+
+onMounted(async () => {
+  try {
+    const r = await api<{ enabled: boolean }>("/api/auth/status");
+    enabled.value = r.enabled;
+  } catch (e) {
+    error.value = (e as Error).message || "无法获取注册状态，请稍后重试";
+  }
+});
 
 async function submit() {
+  if (busy.value) return;
   error.value = "";
   if (password.value !== confirm.value) {
     error.value = "两次密码不一致";
     return;
   }
+  busy.value = true;
   try {
     const r = await api<{ requiresVerification: boolean; testCode?: string }>("/api/auth/signup", {
       method: "POST",
       body: JSON.stringify({ email: email.value, password: password.value, terms: terms.value }),
     });
     sessionStorage.setItem("nx-inbox-verify", JSON.stringify({ email: email.value, code: r.testCode ?? "" }));
-    router.push(r.requiresVerification ? "/verify" : "/");
+    await router.push(r.requiresVerification ? "/verify" : "/");
   } catch (e) {
     error.value = (e as Error).message;
+  } finally {
+    busy.value = false;
   }
 }
 </script>
@@ -75,7 +88,7 @@ async function submit() {
       </label>
       <label class="check"><input v-model="terms" type="checkbox" /> 我已阅读并同意服务条款与隐私政策</label>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
-      <button class="primary" :disabled="!terms">创建账号</button>
+      <button class="primary" :disabled="!terms || busy">{{ busy ? "正在创建…" : "创建账号" }}</button>
     </form>
     <p class="auth-foot">已有账号？<router-link to="/login">登录</router-link></p>
   </AuthShell>

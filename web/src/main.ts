@@ -2,7 +2,7 @@ import { createApp } from "vue";
 import { createRouter, createWebHistory } from "vue-router";
 import App from "./App.vue";
 import "./style.css";
-import { api } from "./api";
+import { api, publicUrl } from "./api";
 import { routes } from "./routes";
 import { setCurrentUserRole } from "./session";
 import { initMotionEffects, routeLoading } from "./motion";
@@ -62,7 +62,7 @@ router.onError((error, to) => {
     const key = "nx-inbox-chunk-reload";
     if (sessionStorage.getItem(key) !== to.fullPath) {
       sessionStorage.setItem(key, to.fullPath);
-      window.location.assign(to.fullPath);
+      window.location.assign(publicUrl(to.fullPath));
     }
   }
 });

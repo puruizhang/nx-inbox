@@ -87,7 +87,7 @@ const provider: Provider = {
   },
   sendTransport() {
     return async (mail) => {
-      if (failTransport) throw new Error("smtp down");
+      if (failTransport) throw Object.assign(new Error("smtp down"), { code: "ECONNREFUSED" });
       sentMail.push(mail);
       return { providerMessageId: `smtp-${sentMail.length}` };
     };
@@ -260,58 +260,71 @@ test("claim leases are exclusive across consumers and expire", async () => {
   app.close();
 });
 
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error("Timed out waiting for condition");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 test("signed webhooks cover reject, dry-run, submit success and failure without the body", async () => {
   webhookHits.length = 0;
   sentMail.length = 0;
   failTransport = false;
   process.env.WEBHOOK_URL = `http://127.0.0.1:${hookPort}/hook`;
   process.env.WEBHOOK_SECRET = "hook-secret";
+  process.env.NX_INBOX_ALLOW_PRIVATE_WEBHOOKS = "true";
   const app = await startApp();
-  const drafted = await call(app, {
-    method: "POST",
-    path: "/api/mail/drafts",
-    headers: sendAuth,
-    body: { mailboxId: "box-1", to: ["alice@example.test"], subject: "机密主题", text: "机密正文不应出现在 webhook", idempotency_key: "hook-1" },
-  });
-  assert.equal(drafted.status, 201, JSON.stringify(drafted.body));
-  const rejected = await call(app, {
-    method: "POST",
-    path: `/api/mail/drafts/${drafted.body.draftId}/reject`,
-    headers: sendAuth,
-    body: {},
-  });
-  assert.equal(rejected.status, 200);
-  assert.equal(webhookHits.length, 1);
-  const payload = JSON.parse(webhookHits[0].body) as Record<string, string>;
-  assert.equal(payload.event, "draft.rejected");
-  assert.equal(payload.draftId, drafted.body.draftId);
-  for (const key of ["text", "subject", "body", "token", "password", "html"]) {
-    assert.equal(key in payload, false);
-  }
-  assert.equal(webhookHits[0].body.includes("机密"), false);
-  const expected = signWebhook("hook-secret", webhookHits[0].timestamp, webhookHits[0].body);
-  assert.equal(webhookHits[0].signature, `v1=${expected}`);
-  assert.equal(createHmac("sha256", "hook-secret").update(`${webhookHits[0].timestamp}.${webhookHits[0].body}`).digest("hex"), expected);
-
-  const dryDraft = await call(app, {
-    method: "POST",
-    path: "/api/mail/drafts",
-    headers: sendAuth,
-    body: { mailboxId: "box-1", to: ["alice@example.test"], subject: "干跑", text: "干跑正文", idempotency_key: "hook-dry" },
-  });
-  const dry = await call(app, {
-    method: "POST",
-    path: `/api/mail/drafts/${dryDraft.body.draftId}/send`,
-    headers: sendAuth,
-    body: { confirmed: true },
-  });
-  assert.equal(dry.body.dryRun, true);
-  assert.equal(JSON.parse(webhookHits.at(-1)!.body).event, "send.dry_run");
-  assert.equal(sentMail.length, 0);
-
-  process.env.NX_INBOX_SEND_DRY_RUN = "false";
-  failTransport = true;
   try {
+    const drafted = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sendAuth,
+      body: { mailboxId: "box-1", to: ["alice@example.test"], subject: "机密主题", text: "机密正文不应出现在 webhook", idempotency_key: "hook-1" },
+    });
+    assert.equal(drafted.status, 201, JSON.stringify(drafted.body));
+    const rejected = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${drafted.body.draftId}/reject`,
+      headers: sendAuth,
+      body: {},
+    });
+    assert.equal(rejected.status, 200);
+    await waitFor(() => webhookHits.length >= 1);
+    assert.equal(webhookHits.length, 1);
+    const payload = JSON.parse(webhookHits[0].body) as Record<string, string>;
+    assert.equal(payload.event, "draft.rejected");
+    assert.equal(payload.draftId, drafted.body.draftId);
+    for (const key of ["text", "subject", "body", "token", "password", "html"]) {
+      assert.equal(key in payload, false);
+    }
+    assert.equal(webhookHits[0].body.includes("机密"), false);
+    const expected = signWebhook("hook-secret", webhookHits[0].timestamp, webhookHits[0].body);
+    assert.equal(webhookHits[0].signature, `v1=${expected}`);
+    assert.equal(createHmac("sha256", "hook-secret").update(`${webhookHits[0].timestamp}.${webhookHits[0].body}`).digest("hex"), expected);
+
+    const dryDraft = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sendAuth,
+      body: { mailboxId: "box-1", to: ["alice@example.test"], subject: "干跑", text: "干跑正文", idempotency_key: "hook-dry" },
+    });
+    const dry = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${dryDraft.body.draftId}/send`,
+      headers: sendAuth,
+      body: { confirmed: true },
+    });
+    assert.equal(dry.body.dryRun, true);
+    await waitFor(() => webhookHits.length >= 2);
+    assert.equal(JSON.parse(webhookHits.at(-1)!.body).event, "send.dry_run");
+    assert.equal(sentMail.length, 0);
+
+    process.env.NX_INBOX_SEND_DRY_RUN = "false";
+    failTransport = true;
     const failDraft = await call(app, {
       method: "POST",
       path: "/api/mail/drafts",
@@ -326,6 +339,7 @@ test("signed webhooks cover reject, dry-run, submit success and failure without 
     });
     assert.equal(failed.status, 400);
     assert.equal(failed.body.error, "send_failed");
+    await waitFor(() => webhookHits.length >= 3);
     assert.equal(JSON.parse(webhookHits.at(-1)!.body).event, "send.failed");
     assert.equal(webhookHits.at(-1)!.body.includes("失败正文"), false);
     failTransport = false;
@@ -342,6 +356,7 @@ test("signed webhooks cover reject, dry-run, submit success and failure without 
       body: { confirmed: true },
     });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    await waitFor(() => webhookHits.length >= 4);
     const submitted = JSON.parse(webhookHits.at(-1)!.body) as { event: string; providerMessageId?: string };
     assert.equal(submitted.event, "send.submitted");
     assert.match(submitted.providerMessageId ?? "", /^smtp-/);
@@ -351,8 +366,78 @@ test("signed webhooks cover reject, dry-run, submit success and failure without 
     delete process.env.NX_INBOX_SEND_DRY_RUN;
     delete process.env.WEBHOOK_URL;
     delete process.env.WEBHOOK_SECRET;
+    delete process.env.NX_INBOX_ALLOW_PRIVATE_WEBHOOKS;
+    app.close();
   }
-  app.close();
+});
+
+test("outbound webhook retry loops never block /reject or /send HTTP responses", async () => {
+  const { WebhookStore } = await import("./webhook-store.js");
+  const webhookStore = await WebhookStore.open(
+    process.env.NX_INBOX_AUTH_PATH!,
+    Buffer.from(process.env.NX_INBOX_CREDENTIALS_KEY!, "hex"),
+  );
+  webhookStore.createWebhook({
+    userId: "send-token",
+    name: "Slow Retrying Hook",
+    url: "https://slow-hook.example.test/hook",
+    events: ["draft.rejected", "send.dry_run"],
+    mailboxIds: [],
+    includeSubject: false,
+    includeText: false,
+  });
+  let fetchAttempts = 0;
+  const app = await createApp({
+    providers: registry,
+    now: () => new Date(clock),
+    webhookStore,
+    webhookDeliverOptions: {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      retryDelaysMs: [0, 5000, 20000],
+      fetchImpl: async () => {
+        fetchAttempts += 1;
+        return new Response("upstream down", { status: 500 });
+      },
+    },
+  });
+  await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+  try {
+    const rejectDraft = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sendAuth,
+      body: { mailboxId: "box-1", to: ["alice@example.test"], subject: "异步退回", text: "正文", idempotency_key: "nonblock-reject" },
+    });
+    const t0 = Date.now();
+    const rejected = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${rejectDraft.body.draftId}/reject`,
+      headers: sendAuth,
+      body: {},
+    });
+    assert.equal(rejected.status, 200);
+    assert.ok(Date.now() - t0 < 500, `reject blocked for ${Date.now() - t0}ms`);
+
+    const sendDraft = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sendAuth,
+      body: { mailboxId: "box-1", to: ["alice@example.test"], subject: "异步发送", text: "正文", idempotency_key: "nonblock-send" },
+    });
+    const t1 = Date.now();
+    const sent = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${sendDraft.body.draftId}/send`,
+      headers: sendAuth,
+      body: { confirmed: true },
+    });
+    assert.equal(sent.status, 200);
+    assert.ok(Date.now() - t1 < 500, `send blocked for ${Date.now() - t1}ms`);
+    await waitFor(() => fetchAttempts >= 2);
+  } finally {
+    app.close();
+    webhookStore.close();
+  }
 });
 
 test("llm review stays silent unless fully configured, then blocks an off-topic reply without sending", async () => {
@@ -428,7 +513,7 @@ test("llm review stays silent unless fully configured, then blocks an off-topic 
     assert.equal(sentMail.length, 1);
     const db = new Database(process.env.NX_INBOX_AUTH_PATH!);
     try {
-      for (const status of ["sending", "rejected", "expired"]) {
+      for (const status of ["sending", "send_unknown", "rejected", "expired"]) {
         const created = await call(app, {
           method: "POST", path: "/api/mail/drafts", headers: sendAuth,
           body: { mailboxId: "box-1", to: ["alice@example.test"], subject: `Status ${status}`, text: "A reply", replyToMessageId: "msg-1" },
@@ -439,8 +524,15 @@ test("llm review stays silent unless fully configured, then blocks an off-topic 
           method: "POST", path: `/api/mail/drafts/${created.body.draftId}/send`, headers: sendAuth,
           body: { confirmed: true },
         });
-        assert.equal(blocked.status, status === "sending" ? 409 : 400);
-        assert.equal(blocked.body.error, status === "sending" ? "send_in_progress" : "draft_not_sendable");
+        assert.equal(blocked.status, status === "sending" || status === "send_unknown" ? 409 : 400);
+        assert.equal(
+          blocked.body.error,
+          status === "sending"
+            ? "send_in_progress"
+            : status === "send_unknown"
+              ? "send_outcome_unknown"
+              : "draft_not_sendable",
+        );
         assert.equal(llmHits.length, 3);
       }
     } finally { db.close(); }
@@ -548,11 +640,80 @@ test("reviewOutboundDraft returns unavailable on HTTP, network, or parse failure
       }),
       "unavailable",
     );
+    assert.equal(
+      await reviewOutboundDraft(
+        { ...draft, replyToMessageId: "msg-1" },
+        async () => {
+          throw new Error("imap read failed");
+        },
+        async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"onTopic":true}' } }] }), { status: 200 }),
+      ),
+      "unavailable",
+    );
   } finally {
     delete process.env.NX_INBOX_LLM_REVIEW;
     delete process.env.NX_INBOX_LLM_BASE_URL;
     delete process.env.NX_INBOX_LLM_API_KEY;
     delete process.env.NX_INBOX_LLM_MODEL;
+  }
+});
+
+test("readSource failure blocks send by default and respects NX_INBOX_LLM_REVIEW_FAIL_OPEN=true", async () => {
+  const failingReadProvider: Provider = {
+    ...provider,
+    async read(id) {
+      if (id === "msg-fail") throw new Error("upstream read timeout");
+      return id === "msg-1" ? message : null;
+    },
+  };
+  const prevRead = failingReadProvider.read;
+  let shouldThrow = false;
+  failingReadProvider.read = async (id, mailboxId) => {
+    if (shouldThrow) throw new Error("upstream read timeout");
+    return prevRead(id, mailboxId);
+  };
+  const failRegistry = new ProviderRegistry([], false, false, [failingReadProvider]);
+  const app = await createApp({ providers: failRegistry, now: () => new Date(clock) });
+  await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+  process.env.NX_INBOX_LLM_REVIEW = "true";
+  process.env.NX_INBOX_LLM_BASE_URL = `http://127.0.0.1:${hookPort}`;
+  process.env.NX_INBOX_LLM_API_KEY = "llm-key";
+  process.env.NX_INBOX_LLM_MODEL = "review-model";
+  delete process.env.NX_INBOX_LLM_REVIEW_FAIL_OPEN;
+  try {
+    const drafted = await call(app, {
+      method: "POST",
+      path: "/api/mail/drafts",
+      headers: sendAuth,
+      body: { mailboxId: "box-1", to: ["alice@example.test"], subject: "Re: 报价", text: "明天发你。", replyToMessageId: "msg-1", idempotency_key: "read-fail-1" },
+    });
+    assert.equal(drafted.status, 201);
+    shouldThrow = true;
+    const blocked = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${drafted.body.draftId}/send`,
+      headers: sendAuth,
+      body: { confirmed: true },
+    });
+    assert.equal(blocked.status, 503);
+    assert.equal(blocked.body.error, "llm_review_unavailable");
+
+    process.env.NX_INBOX_LLM_REVIEW_FAIL_OPEN = "true";
+    const allowed = await call(app, {
+      method: "POST",
+      path: `/api/mail/drafts/${drafted.body.draftId}/send`,
+      headers: sendAuth,
+      body: { confirmed: true },
+    });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.body.dryRun, true);
+  } finally {
+    delete process.env.NX_INBOX_LLM_REVIEW;
+    delete process.env.NX_INBOX_LLM_BASE_URL;
+    delete process.env.NX_INBOX_LLM_API_KEY;
+    delete process.env.NX_INBOX_LLM_MODEL;
+    delete process.env.NX_INBOX_LLM_REVIEW_FAIL_OPEN;
+    app.close();
   }
 });
 

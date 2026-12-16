@@ -155,6 +155,8 @@ export interface MailboxItem {
   enabled?: boolean;
   connectionId?: string;
   folderRole?: FolderRole;
+  signature?: string;
+  signatureEnabled?: boolean;
 }
 
 export interface AttachmentItem {
@@ -195,6 +197,8 @@ export interface AccountImapConnection {
   smtpHost?: string | null;
   smtpPort?: number | null;
   smtpUsername?: string | null;
+  signature?: string;
+  signatureEnabled?: boolean;
 }
 
 export interface AccountOAuthConnection {
@@ -205,6 +209,8 @@ export interface AccountOAuthConnection {
   enabled: boolean;
   tenant?: string;
   lastError?: string | null;
+  signature?: string;
+  signatureEnabled?: boolean;
 }
 
 export interface OAuthProviderCardStatus {
@@ -289,13 +295,25 @@ function resolveInstanceId(instance: InstanceRef): InstanceId {
 }
 
 export type SessionExpiredListener = (instanceId: InstanceId) => void;
+export type SessionRefreshedListener = (
+  instanceId: InstanceId,
+  sessionId: SessionId,
+  expiresAt: number,
+) => void;
 export type ClockOffsetListener = (offsetMs: number) => void;
 
 let sessionExpiredListener: SessionExpiredListener | null = null;
+let sessionRefreshedListener: SessionRefreshedListener | null = null;
 let clockOffsetListener: ClockOffsetListener | null = null;
 
 export function registerSessionExpiredListener(listener: SessionExpiredListener | null): void {
   sessionExpiredListener = listener;
+}
+
+export function registerSessionRefreshedListener(
+  listener: SessionRefreshedListener | null,
+): void {
+  sessionRefreshedListener = listener;
 }
 
 export function registerClockOffsetListener(listener: ClockOffsetListener | null): void {
@@ -442,6 +460,7 @@ async function performRefreshLocked(instance: ServerInstanceRecord, currentToken
     if (data.ok && data.sessionToken) {
       await setSessionToken(instance.id, data.sessionToken);
       await updateInstanceSessionMeta(instance.id, data.sessionId as SessionId, data.expiresAt);
+      sessionRefreshedListener?.(instance.id, data.sessionId as SessionId, data.expiresAt);
       return data.sessionToken;
     }
     return currentToken;
@@ -569,6 +588,20 @@ export const mobileAuthApi = {
     return data;
   },
 
+  async resendVerificationCode(
+    baseUrl: string,
+    email: string,
+  ): Promise<{ ok: boolean; message?: string }> {
+    const { data } = await fetchJsonRaw<{ ok: boolean; message?: string }>(
+      `${baseUrl}/api/auth/verify/resend`,
+      {
+        method: "POST",
+        body: JSON.stringify({ email }),
+      },
+    );
+    return data;
+  },
+
   async forgot(baseUrl: string, email: string): Promise<{ ok: boolean; message?: string }> {
     const { data } = await fetchJsonRaw<{ ok: boolean; message?: string }>(`${baseUrl}/api/auth/forgot`, {
       method: "POST",
@@ -590,6 +623,13 @@ export const mobileAuthApi = {
     return data;
   },
 };
+
+export async function resendVerificationCode(
+  baseUrl: string,
+  email: string,
+): Promise<{ ok: boolean; message?: string }> {
+  return mobileAuthApi.resendVerificationCode(baseUrl, email);
+}
 
 export const mobileApi = {
   async listSessions(instanceId: InstanceId): Promise<MobileSessionInfo[]> {
@@ -789,6 +829,8 @@ export const mobileApi = {
       subject: string;
       text: string;
       replyToMessageId?: string;
+      replyToMailboxId?: string;
+      includeSignature?: boolean;
       attachments?: Array<{ name: string; contentType: string; contentBase64: string }>;
       idempotency_key?: string;
     },
@@ -917,6 +959,27 @@ export const mobileApi = {
       {
         method: "POST",
         body: JSON.stringify({ enabled }),
+      },
+    );
+    return data;
+  },
+
+  async setMailboxSignature(
+    instanceId: InstanceId,
+    connectionId: string,
+    body: { signature: string; enabled: boolean },
+  ): Promise<{ ok: boolean; connectionId: string; signature: string; signatureEnabled: boolean }> {
+    const { data } = await authedRequest<{
+      ok: boolean;
+      connectionId: string;
+      signature: string;
+      signatureEnabled: boolean;
+    }>(
+      instanceId,
+      `/api/account/mailboxes/${encodeURIComponent(connectionId)}/signature`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
       },
     );
     return data;

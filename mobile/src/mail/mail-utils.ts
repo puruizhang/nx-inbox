@@ -1,4 +1,7 @@
 import type { FolderRole } from "@contract/index";
+import { getSecureRandomBytes, type SecureRandomDeps } from "../auth/pkce";
+
+declare const require: ((id: string) => unknown) | undefined;
 
 export const MAX_DRAFT_ATTACHMENTS = 10;
 export const ATTACHMENT_BYTE_LIMIT = 10 * 1024 * 1024;
@@ -303,21 +306,60 @@ export function parseAddressList(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function createIdempotencyKey(): string {
-  const cryptoObj = globalThis.crypto as { randomUUID?: () => string; getRandomValues?: (arr: Uint8Array) => Uint8Array } | undefined;
-  if (cryptoObj?.randomUUID) {
+export function createIdempotencyKey(deps?: SecureRandomDeps): string {
+  const cryptoObj =
+    deps && "cryptoObj" in deps
+      ? deps.cryptoObj
+      : (globalThis.crypto as SecureRandomDeps["cryptoObj"] | undefined);
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
     return cryptoObj.randomUUID();
   }
-  const bytes = new Uint8Array(16);
-  if (cryptoObj?.getRandomValues) {
-    cryptoObj.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
+  const bytes = getSecureRandomBytes(16, deps);
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export interface AttachmentFsLike {
+  cacheDirectory?: string | null;
+  documentDirectory?: string | null;
+  readDirectoryAsync?: (dirUri: string) => Promise<string[]>;
+  deleteAsync?: (fileUri: string, options?: { idempotent?: boolean }) => Promise<void>;
+}
+
+function resolveFileSystem(): AttachmentFsLike | null {
+  if (typeof require !== "function") return null;
+  try {
+    return require("expo-file-system") as AttachmentFsLike;
+  } catch {
+    return null;
+  }
+}
+
+export async function purgeCachedAttachments(fsOverride?: AttachmentFsLike): Promise<number> {
+  const fs = fsOverride ?? resolveFileSystem();
+  if (!fs || typeof fs.readDirectoryAsync !== "function" || typeof fs.deleteAsync !== "function") {
+    return 0;
+  }
+  const dirs = [
+    ...new Set([fs.cacheDirectory, fs.documentDirectory].filter((d): d is string => Boolean(d))),
+  ];
+  let deleted = 0;
+  for (const rawDir of dirs) {
+    const dir = rawDir.endsWith("/") ? rawDir : `${rawDir}/`;
+    try {
+      const entries = await fs.readDirectoryAsync(dir);
+      for (const entry of entries) {
+        if (!entry.startsWith("nx_att_")) continue;
+        try {
+          await fs.deleteAsync(`${dir}${entry}`, { idempotent: true });
+          deleted += 1;
+        } catch {
+        }
+      }
+    } catch {
+    }
+  }
+  return deleted;
 }

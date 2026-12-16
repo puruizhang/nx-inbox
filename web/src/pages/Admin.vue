@@ -67,7 +67,7 @@ onMounted(load);
       <p>本页不做用户管理</p>
     </div>
   </div>
-  <p class="page-note">只读查询。不展示正文、主题、令牌、密码。普通用户只能看到自己的记录。最多显示最近 100 条。</p>
+  <p class="page-note">只读查询（仅管理员可见）。不展示正文、主题、令牌、密码。留空操作者可查看全部成员记录，最多显示最近 100 条。</p>
   <form class="filter-bar" @submit.prevent="load">
     <label>开始时间
       <input v-model="since" type="datetime-local" />
@@ -83,7 +83,7 @@ onMounted(load);
       </select>
     </label>
     <label>操作者
-      <input v-model="operator" placeholder="留空则看自己的记录" />
+      <input v-model="operator" placeholder="成员邮箱或操作者 ID（留空看全部）" />
     </label>
     <button class="secondary" type="submit">查询</button>
   </form>
@@ -93,7 +93,7 @@ onMounted(load);
   </div>
   <div v-else-if="!records.length" class="empty">
     <h2>没有符合条件的记录</h2>
-    <p>这里只列出你自己的操作。换一个时间或动作再查一次。</p>
+    <p>没有匹配当前筛选条件的审计记录。换一个时间、动作或操作者再查一次。</p>
   </div>
   <div v-else class="data-table-wrap">
     <table class="data-table">

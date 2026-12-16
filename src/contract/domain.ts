@@ -10,7 +10,7 @@ export type DraftId = Brand<string, "DraftId">;
 
 export type MemberRole = "member" | "approver" | "admin";
 
-export type DraftStatus = "prepared" | "rejected" | "expired" | "sending" | "sent";
+export type DraftStatus = "prepared" | "rejected" | "expired" | "sending" | "send_unknown" | "sent";
 
 export type DraftSource = "web" | "mcp";
 
@@ -43,6 +43,7 @@ export const DRAFT_FAILURE_MESSAGES: Readonly<Record<string, string>> = {
   duplicate: "与短时间内已发送的邮件完全相同，未提交",
   claimed_attachment: "正文写了附件但没有附件，未提交",
   mailbox_forbidden: "你没有确认这只邮箱的权限",
+  send_outcome_unknown: "上游投递结果未知，已锁定防重发，请先到已发送文件夹核对后再决定是否重新起草",
 };
 
 export type ServerHealthPayload = {
@@ -88,6 +89,7 @@ export type DraftGateState =
       rejectReason?: RejectReason;
     }
   | { kind: "sending"; draftId: DraftId }
+  | { kind: "send_unknown"; draftId: DraftId }
   | { kind: "sent"; draftId: DraftId; dryRun: boolean; sentMailboxId?: MailboxId }
   | { kind: "rejected"; draftId: DraftId; rejectReason: RejectReason | null }
   | { kind: "expired"; draftId: DraftId };

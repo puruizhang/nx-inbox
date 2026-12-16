@@ -31,6 +31,7 @@ import {
   codeAttemptTracker,
   hardenDbFilePermissions,
   isCrossSiteMutation,
+  isProxyTrusted,
   readJsonBody,
 } from "./security.js";
 import {
@@ -47,6 +48,7 @@ import {
   type TokenProfile,
 } from "./access-policy.js";
 import type { MobilePlatform, MobileSessionInfo, SessionPlatform } from "./contract/index.js";
+import { type MailboxSignature, validateSignatureInput } from "./signature.js";
 
 const scrypt = promisify(scryptCallback);
 const cookieName = "nx_inbox_session";
@@ -90,7 +92,7 @@ export async function initializeAccounts(): Promise<void> {
   db.pragma("synchronous = NORMAL");
   db.pragma("busy_timeout = 5000");
   db.exec(`
-    CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, later_connect INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT 'member');
+    CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, later_connect INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT 'member', mcp_direct_send INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS one_time_tokens (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, purpose TEXT NOT NULL, expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS user_mailboxes (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, address TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL, secret TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -101,6 +103,7 @@ export async function initializeAccounts(): Promise<void> {
   migrateOauthColumns();
   migrateAccessPolicy();
   migrateSessionColumns();
+  oauthStateStore.attachDatabase(db);
   hardenDbFilePermissions(currentDbPath);
 }
 
@@ -142,6 +145,9 @@ function migrateAccessPolicy(): void {
     db.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'");
     db.exec("UPDATE users SET role = 'admin'");
   }
+  if (!userColumns.has("mcp_direct_send")) {
+    db.exec("ALTER TABLE users ADD COLUMN mcp_direct_send INTEGER NOT NULL DEFAULT 0");
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS access_tokens (
       id TEXT PRIMARY KEY,
@@ -175,6 +181,12 @@ function migrateAccessPolicy(): void {
     CREATE TABLE IF NOT EXISTS mailbox_quotas (
       mailbox_id TEXT PRIMARY KEY,
       hourly_limit INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS mailbox_signatures (
+      connection_id TEXT PRIMARY KEY,
+      signature TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
     );
   `);
 }
@@ -328,6 +340,30 @@ export function registerMailboxChangeListener(listener: MailboxChangeListener): 
 
 function emitMailboxChange(event: MailboxChangeEvent): void {
   for (const listener of mailboxChangeListeners) {
+    try {
+      listener(event);
+    } catch {
+    }
+  }
+}
+
+export type MailboxGrantChangeEvent = {
+  userId: string;
+  mailboxId: string;
+  level: MailboxLevel;
+};
+type MailboxGrantChangeListener = (event: MailboxGrantChangeEvent) => void;
+const mailboxGrantChangedListeners = new Set<MailboxGrantChangeListener>();
+
+export function registerMailboxGrantChangedListener(listener: MailboxGrantChangeListener): () => void {
+  mailboxGrantChangedListeners.add(listener);
+  return () => {
+    mailboxGrantChangedListeners.delete(listener);
+  };
+}
+
+function emitMailboxGrantChanged(event: MailboxGrantChangeEvent): void {
+  for (const listener of mailboxGrantChangedListeners) {
     try {
       listener(event);
     } catch {
@@ -541,6 +577,8 @@ export type MailboxConnectionView = Mailbox & {
   smtpHost: string | null;
   smtpPort: number | null;
   smtpUsername: string | null;
+  signature: string;
+  signatureEnabled: boolean;
 };
 
 export type OAuthConnectionView = {
@@ -551,6 +589,8 @@ export type OAuthConnectionView = {
   enabled: boolean;
   tenant: string;
   lastError: string | null;
+  signature: string;
+  signatureEnabled: boolean;
 };
 
 export type MailboxOpResult<T> =
@@ -611,6 +651,7 @@ function mailboxList(userId: string): MailboxConnectionView[] {
     const displayStatus = mailbox.enabled ? mailbox.status || "connected" : "disabled";
     const existing = byAddress.get(mailbox.address);
     if (!existing) {
+      const sig = signatureForConnection(mailbox.id);
       byAddress.set(mailbox.address, {
         id: mailbox.id,
         displayName: mailbox.address,
@@ -629,6 +670,8 @@ function mailboxList(userId: string): MailboxConnectionView[] {
         smtpHost: mailbox.smtp_host ?? null,
         smtpPort: mailbox.smtp_port ?? null,
         smtpUsername: mailbox.smtp_username ?? null,
+        signature: sig.text,
+        signatureEnabled: sig.enabled,
       } as MailboxConnectionView);
     } else {
       existing.status = foldedMailboxStatus([existing.status, displayStatus]) as typeof existing.status;
@@ -659,7 +702,20 @@ function decryptSecret(value: string): string {
 function oauthConnectionList(userId: string): OAuthConnectionView[] {
   if (!db) return [];
   const rows = db.prepare("SELECT id,address,provider,status,enabled,tenant,last_error FROM user_oauth_connections WHERE user_id=? ORDER BY created_at").all(userId) as Array<{ id: string; address: string; provider: string; status: string; enabled: number; tenant: string | null; last_error: string | null }>;
-  return rows.map((row) => ({ id: row.id, address: row.address, provider: row.provider, status: row.status, enabled: !!row.enabled, tenant: row.tenant || "organizations", lastError: row.last_error ?? null }));
+  return rows.map((row) => {
+    const sig = signatureForConnection(row.id);
+    return {
+      id: row.id,
+      address: row.address,
+      provider: row.provider,
+      status: row.enabled ? row.status : "disabled",
+      enabled: !!row.enabled,
+      tenant: row.tenant || "organizations",
+      lastError: row.last_error ?? null,
+      signature: sig.text,
+      signatureEnabled: sig.enabled,
+    };
+  });
 }
 
 export function oauthProviderStatus() {
@@ -1036,7 +1092,7 @@ export function setMailboxConnectionEnabled(
   userId: string,
   connectionId: string,
   enabled: unknown,
-): MailboxOpResult<{ ok: true; enabled: boolean; status: "connected" | "disabled" }> {
+): MailboxOpResult<{ ok: true; enabled: boolean; status: string }> {
   if (!db) return { ok: false, status: 503, error: "unavailable", message: "账号库不可用" };
   if (typeof enabled !== "boolean") {
     return { ok: false, status: 400, error: "invalid_request", message: "enabled 必须是布尔值" };
@@ -1045,17 +1101,112 @@ export function setMailboxConnectionEnabled(
   if (!id) return { ok: false, status: 400, error: "invalid_request", message: "请提供有效的 connectionId" };
   const row = db.prepare("SELECT address FROM user_mailboxes WHERE id=? AND user_id=?").get(id, userId) as { address: string } | undefined;
   const enabledFlag = enabled ? 1 : 0;
-  const status = enabled ? "connected" : "disabled";
+  let status: string;
   if (row) {
-    db.prepare("UPDATE user_mailboxes SET enabled=?, status=? WHERE user_id=? AND address=?").run(enabledFlag, status, userId, row.address);
+    if (enabled) {
+      db.prepare(
+        "UPDATE user_mailboxes SET enabled=1, status = CASE WHEN status IN ('needs_reauth', 'error') THEN status ELSE 'connected' END WHERE user_id=? AND address=?",
+      ).run(userId, row.address);
+      const rows = db
+        .prepare("SELECT status FROM user_mailboxes WHERE user_id=? AND address=?")
+        .all(userId, row.address) as Array<{ status: string }>;
+      status = foldedMailboxStatus(rows.map((item) => item.status || "connected"));
+    } else {
+      db.prepare(
+        "UPDATE user_mailboxes SET enabled=0, status = CASE WHEN status IN ('needs_reauth', 'error') THEN status ELSE 'disabled' END WHERE user_id=? AND address=?",
+      ).run(userId, row.address);
+      status = "disabled";
+    }
   } else {
-    const updated = db.prepare("UPDATE user_oauth_connections SET enabled=?, status=?, updated_at=? WHERE id=? AND user_id=?").run(enabledFlag, status, new Date().toISOString(), id, userId);
-    if (!updated.changes) {
+    const oauthRow = db
+      .prepare("SELECT status FROM user_oauth_connections WHERE id=? AND user_id=?")
+      .get(id, userId) as { status: string } | undefined;
+    if (!oauthRow) {
       return { ok: false, status: 404, error: "not_found", message: "邮箱连接不存在" };
     }
+    const preserved = oauthRow.status === "needs_reauth" || oauthRow.status === "error";
+    const dbStatus = enabled
+      ? preserved
+        ? oauthRow.status
+        : "connected"
+      : preserved
+        ? oauthRow.status
+        : "disabled";
+    db.prepare("UPDATE user_oauth_connections SET enabled=?, status=?, updated_at=? WHERE id=? AND user_id=?").run(
+      enabledFlag,
+      dbStatus,
+      new Date().toISOString(),
+      id,
+      userId,
+    );
+    status = enabled ? dbStatus : "disabled";
   }
   emitMailboxChange({ userId, connectionId: id, action: enabled ? "enabled" : "disabled", status });
   return { ok: true, status: 200, value: { ok: true, enabled, status } };
+}
+
+export function signatureForConnection(connectionId: string | null): MailboxSignature {
+  if (!db || !connectionId) return { text: "", enabled: true };
+  const row = db
+    .prepare("SELECT signature, enabled FROM mailbox_signatures WHERE connection_id=?")
+    .get(connectionId) as { signature: string; enabled: number } | undefined;
+  if (!row) return { text: "", enabled: true };
+  return { text: row.signature, enabled: !!row.enabled };
+}
+
+export function setMailboxConnectionSignature(
+  userId: string,
+  connectionId: string,
+  input: { signature?: unknown; enabled?: unknown },
+): MailboxOpResult<{ ok: true; connectionId: string; signature: string; signatureEnabled: boolean }> {
+  if (!db) return { ok: false, status: 503, error: "unavailable", message: "账号库不可用" };
+  const id = typeof connectionId === "string" ? connectionId.trim() : "";
+  if (!id) return { ok: false, status: 400, error: "invalid_request", message: "请提供有效的 connectionId" };
+  const ownsImap = db.prepare("SELECT id FROM user_mailboxes WHERE id=? AND user_id=?").get(id, userId) as { id: string } | undefined;
+  const ownsOauth = ownsImap
+    ? undefined
+    : (db.prepare("SELECT id FROM user_oauth_connections WHERE id=? AND user_id=?").get(id, userId) as { id: string } | undefined);
+  if (!ownsImap && !ownsOauth) {
+    return { ok: false, status: 404, error: "not_found", message: "邮箱连接不存在" };
+  }
+  const hasSignature = input?.signature !== undefined;
+  const hasEnabled = input?.enabled !== undefined;
+  if (!hasSignature && !hasEnabled) {
+    return { ok: false, status: 400, error: "invalid_request", message: "请至少提供 signature 或 enabled" };
+  }
+  let validatedSignature: string | undefined;
+  if (hasSignature) {
+    const validated = validateSignatureInput(input.signature);
+    if (!validated.ok) {
+      return { ok: false, status: 400, error: validated.error, message: validated.message };
+    }
+    validatedSignature = validated.text;
+  }
+  if (hasEnabled && typeof input.enabled !== "boolean") {
+    return { ok: false, status: 400, error: "invalid_request", message: "enabled 必须是布尔值" };
+  }
+  const current = signatureForConnection(id);
+  const nextSignature = validatedSignature ?? current.text;
+  const nextEnabled = hasEnabled ? (input.enabled as boolean) : current.enabled;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO mailbox_signatures (connection_id, signature, enabled, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(connection_id) DO UPDATE SET
+       signature=excluded.signature,
+       enabled=excluded.enabled,
+       updated_at=excluded.updated_at`,
+  ).run(id, nextSignature, nextEnabled ? 1 : 0, now);
+  return {
+    ok: true,
+    status: 200,
+    value: {
+      ok: true,
+      connectionId: id,
+      signature: nextSignature,
+      signatureEnabled: nextEnabled,
+    },
+  };
 }
 
 export function deleteMailboxConnection(
@@ -1067,12 +1218,20 @@ export function deleteMailboxConnection(
   if (!id) return { ok: false, status: 400, error: "invalid_request", message: "请提供有效的 connectionId" };
   const row = db.prepare("SELECT address FROM user_mailboxes WHERE id=? AND user_id=?").get(id, userId) as { address: string } | undefined;
   if (row) {
+    const matchingIds = db
+      .prepare("SELECT id FROM user_mailboxes WHERE user_id=? AND address=?")
+      .all(userId, row.address) as Array<{ id: string }>;
     db.prepare("DELETE FROM user_mailboxes WHERE user_id=? AND address=?").run(userId, row.address);
+    const deleteSig = db.prepare("DELETE FROM mailbox_signatures WHERE connection_id=?");
+    for (const item of matchingIds) {
+      deleteSig.run(item.id);
+    }
   } else {
     const deleted = db.prepare("DELETE FROM user_oauth_connections WHERE id=? AND user_id=?").run(id, userId);
     if (!deleted.changes) {
       return { ok: false, status: 404, error: "not_found", message: "邮箱连接不存在" };
     }
+    db.prepare("DELETE FROM mailbox_signatures WHERE connection_id=?").run(id);
   }
   emitMailboxChange({ userId, connectionId: id, action: "deleted" });
   return { ok: true, status: 200, value: { ok: true, connectionId: id } };
@@ -1217,9 +1376,10 @@ function requestHeader(req: IncomingMessage, name: string): string {
   return String(Array.isArray(value) ? value[0] ?? "" : value ?? "").split(",")[0].trim();
 }
 function requestServerBaseUrl(req: IncomingMessage): string {
-  const forwarded = requestHeader(req, "x-forwarded-proto").toLowerCase();
+  const trustProxy = isProxyTrusted();
+  const forwarded = trustProxy ? requestHeader(req, "x-forwarded-proto").toLowerCase() : "";
   const proto = forwarded === "https" || forwarded === "http" ? forwarded : req.socket && (req.socket as { encrypted?: boolean }).encrypted ? "https" : "http";
-  const host = requestHeader(req, "x-forwarded-host") || requestHeader(req, "host");
+  const host = (trustProxy ? requestHeader(req, "x-forwarded-host") : "") || requestHeader(req, "host");
   const base = publicBasePath();
   return host ? `${proto}://${host}${base}` : base || "/";
 }
@@ -1482,14 +1642,6 @@ export function watchableConnectionsForUsers(
   });
 }
 
-export function watchableConnectionsForWebhooks(
-  byUser: Map<string, WebhookTarget[]>,
-): WatchableConnection[] {
-  return watchableConnectionsForUsers(byUser.keys(), {
-    webhooksByUser: byUser,
-    pushUserIds: new Set(),
-  });
-}
 function loadOrIssueAccessToken(userId: string): string {
   if (readCredentialsKey().length !== 32) throw new Error("access token is unavailable until NX_INBOX_CREDENTIALS_KEY is configured");
   const existing = db!.prepare("SELECT secret FROM user_api_tokens WHERE user_id=?").get(userId) as { secret: string } | undefined;
@@ -1502,14 +1654,43 @@ function rotateAccessToken(userId: string): string {
   db!.prepare("DELETE FROM user_api_tokens WHERE user_id=?").run(userId);
   return loadOrIssueAccessToken(userId);
 }
-function accessConfigBody(req: IncomingMessage, accessToken: string): Record<string, unknown> {
+export function isMcpDirectSendEnabled(userId: string): boolean {
+  if (!db) return false;
+  const row = db.prepare("SELECT mcp_direct_send FROM users WHERE id=?").get(userId) as
+    | { mcp_direct_send: number }
+    | undefined;
+  return Boolean(row?.mcp_direct_send);
+}
+
+export function setMcpDirectSendEnabled(
+  userId: string,
+  enabled: unknown,
+): { ok: true; mcpDirectSend: boolean; scopes: Array<"read" | "draft" | "organize" | "send"> } | { ok: false; status: number; error: string; message: string } {
+  if (!db) return { ok: false, status: 503, error: "unavailable", message: "账号库不可用" };
+  if (typeof enabled !== "boolean") {
+    return { ok: false, status: 400, error: "invalid_request", message: "enabled 必须是布尔值" };
+  }
+  const updated = db.prepare("UPDATE users SET mcp_direct_send=? WHERE id=?").run(enabled ? 1 : 0, userId);
+  if (updated.changes !== 1) {
+    return { ok: false, status: 404, error: "not_found", message: "用户不存在" };
+  }
+  return {
+    ok: true,
+    mcpDirectSend: enabled,
+    scopes: enabled ? ["read", "draft", "organize", "send"] : ["read", "draft", "organize"],
+  };
+}
+
+function accessConfigBody(req: IncomingMessage, userId: string, accessToken: string): Record<string, unknown> {
+  const mcpDirectSend = isMcpDirectSendEnabled(userId);
   return {
     transport: "Streamable HTTP",
     path: "/mcp",
     mcpUrl: requestMcpUrl(req),
     authorizationHeader: "Authorization",
     accessToken,
-    scopes: ["read", "draft", "organize"],
+    mcpDirectSend,
+    scopes: mcpDirectSend ? ["read", "draft", "organize", "send"] : ["read", "draft", "organize"],
   };
 }
 
@@ -1518,14 +1699,16 @@ export function accountBearerIdentity(req: IncomingMessage): AccessIdentity | nu
   const token = bearerValue(req);
   if (!token) return null;
   const requireVerification = isEmailVerificationRequired();
-  const legacy = db.prepare("SELECT u.id, u.verified FROM user_api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?").get(hash(token)) as { id: string; verified: number } | undefined;
+  const legacy = db.prepare("SELECT u.id, u.verified, u.mcp_direct_send FROM user_api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?").get(hash(token)) as { id: string; verified: number; mcp_direct_send: number } | undefined;
   if (legacy) {
     if (requireVerification && !legacy.verified) return null;
-    return { actor: legacy.id, userId: legacy.id, scopes: new Set(["read", "draft", "organize"]) };
+    const scopes = new Set<"read" | "draft" | "send" | "organize">(["read", "draft", "organize"]);
+    if (legacy.mcp_direct_send) scopes.add("send");
+    return { actor: legacy.id, userId: legacy.id, scopes };
   }
   const named = db.prepare(
-    "SELECT t.profile, t.mailbox_ids, u.id, u.verified FROM access_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.revoked_at IS NULL",
-  ).get(hash(token)) as { profile: string; mailbox_ids: string; id: string; verified: number } | undefined;
+    "SELECT t.profile, t.mailbox_ids, u.id, u.verified, u.mcp_direct_send FROM access_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.revoked_at IS NULL",
+  ).get(hash(token)) as { profile: string; mailbox_ids: string; id: string; verified: number; mcp_direct_send: number } | undefined;
   if (!named || (requireVerification && !named.verified) || !isTokenProfile(named.profile)) return null;
   let mailboxIds: string[] = [];
   try {
@@ -1534,10 +1717,12 @@ export function accountBearerIdentity(req: IncomingMessage): AccessIdentity | nu
   } catch {
     mailboxIds = [];
   }
+  const scopes = new Set<"read" | "draft" | "send" | "organize">(scopesForProfile(named.profile));
+  if (named.mcp_direct_send) scopes.add("send");
   return {
     actor: named.id,
     userId: named.id,
-    scopes: new Set(scopesForProfile(named.profile)),
+    scopes,
     boundMailboxIds: mailboxIds,
   };
 }
@@ -1551,6 +1736,17 @@ export function accountProviders(req: IncomingMessage, fallback: ProviderRegistr
 }
 
 type ConnectionRecord = { id: string; address: string; ownerId: string; ownerEmail: string };
+
+function listSharedMailboxConnections(
+  userId: string,
+): Array<{ id: string; address: string; level: MailboxLevel; shared: true }> {
+  return listConnections()
+    .filter((conn) => conn.ownerId !== userId)
+    .flatMap((conn) => {
+      const level = mailboxLevelFor(userId, conn.id);
+      return level !== "none" ? [{ id: conn.id, address: conn.address, level, shared: true as const }] : [];
+    });
+}
 
 function listConnections(): ConnectionRecord[] {
   if (!db) return [];
@@ -1615,6 +1811,14 @@ export function userEmail(userId: string): string {
   if (!db) return "";
   const row = db.prepare("SELECT email FROM users WHERE id=?").get(userId) as { email: string } | undefined;
   return row?.email ?? "";
+}
+
+export function findUserIdByEmail(email: string): string | null {
+  if (!db) return null;
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return null;
+  const row = db.prepare("SELECT id FROM users WHERE email=?").get(normalized) as { id: string } | undefined;
+  return row?.id ?? null;
 }
 
 export type MailboxAccess =
@@ -1900,6 +2104,7 @@ export function setMailboxGrant(
       "INSERT INTO mailbox_grants (user_id, mailbox_id, level) VALUES (?, ?, ?) ON CONFLICT(user_id, mailbox_id) DO UPDATE SET level=excluded.level",
     ).run(userId, mailboxId, input.level);
   }
+  emitMailboxGrantChanged({ userId, mailboxId, level: input.level });
   return { ok: true };
 }
 
@@ -2112,6 +2317,54 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
       setSession(res, row.id);
       return json(res, 200, { ok: true }), true;
     }
+    if (path === "/api/auth/verify/resend" && req.method === "POST") {
+      const ipLimit = authRateLimiter.check(`verify_resend:ip:${ip}`, 10, 15 * 60 * 1000);
+      if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
+      const input = await body(req);
+      const email = String(input.email ?? "").trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return json(res, 400, { error: "请检查邮箱格式" }), true;
+      }
+      const emailLimit = authRateLimiter.check(`verify_resend:email:${email}`, 5, 15 * 60 * 1000);
+      if (!emailLimit.allowed) return rateLimited(emailLimit.retryAfterSec);
+      if (!testMode && !readSystemSmtpConfig()) {
+        return json(res, 503, { error: "verification_mail_unavailable", message: "系统验证邮件通道未配置，请联系管理员完成 SMTP 配置" }), true;
+      }
+      const row = db?.prepare("SELECT id, verified FROM users WHERE email=?").get(email) as
+        | { id: string; verified: number }
+        | undefined;
+      let code: string | undefined;
+      if (row && !row.verified) {
+        const nextCode = String(randomBytes(4).readUInt32BE() % 1000000).padStart(6, "0");
+        if (!testMode) {
+          try {
+            await deliverSystemMail(
+              email,
+              "Nx Inbox 邮箱验证",
+              `你的 Nx Inbox 验证码是 ${nextCode}，30 分钟内有效。请勿泄露给他人。`,
+            );
+          } catch {
+            return json(res, 503, { error: "verification_mail_unavailable", message: "验证邮件发送失败，请稍后重试" }), true;
+          }
+        }
+        codeAttemptTracker.clearKey(`verify:${row.id}`);
+        db!.transaction(() => {
+          db!.prepare("DELETE FROM one_time_tokens WHERE user_id=? AND purpose='verify'").run(row.id);
+          db!.prepare("INSERT INTO one_time_tokens (token_hash,user_id,purpose,expires_at) VALUES (?,?,?,?)").run(
+            hash(nextCode),
+            row.id,
+            "verify",
+            Date.now() + 30 * 60 * 1000,
+          );
+        }).immediate();
+        code = nextCode;
+      }
+      return json(res, 200, {
+        ok: true,
+        message: "如该邮箱尚未完成验证，将重新发送验证码",
+        ...(testMode && code ? { testCode: code } : {}),
+      }), true;
+    }
     if (path === "/api/auth/forgot" && req.method === "POST") {
       const ipLimit = authRateLimiter.check(`forgot:ip:${ip}`, 10, 15 * 60 * 1000);
       if (!ipLimit.allowed) return rateLimited(ipLimit.retryAfterSec);
@@ -2145,7 +2398,7 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
       const nextDigest = await passwordHash(String(input.password));
       const revokedAt = new Date().toISOString();
       db!.transaction(() => {
-        db!.prepare("UPDATE users SET password_hash=? WHERE id=?").run(nextDigest, row.id);
+        db!.prepare("UPDATE users SET password_hash=?, verified=1 WHERE id=?").run(nextDigest, row.id);
         db!.prepare("DELETE FROM sessions WHERE user_id=?").run(row.id);
         db!.prepare("DELETE FROM one_time_tokens WHERE user_id=?").run(row.id);
         db!.prepare("DELETE FROM user_api_tokens WHERE user_id=?").run(row.id);
@@ -2299,6 +2552,25 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
       db!.prepare("DELETE FROM sessions WHERE token_hash=? AND client_type='mobile'").run(sessionCtx.tokenHash);
       emitSessionRevoked({ userId: sessionCtx.user.id, sessionId: sessionCtx.sessionId, tokenHash: sessionCtx.tokenHash });
       return json(res, 200, { ok: true }), true;
+    }
+    if (path === "/api/account/mcp-direct-send" && req.method === "GET") {
+      const sessionCtx = requireHumanSessionContext(req, res);
+      if (!sessionCtx) return true;
+      if (requireVerification && !sessionCtx.user.verified) return json(res, 401, { error: "unauthorized" }), true;
+      const mcpDirectSend = isMcpDirectSendEnabled(sessionCtx.user.id);
+      return json(res, 200, {
+        mcpDirectSend,
+        scopes: mcpDirectSend ? ["read", "draft", "organize", "send"] : ["read", "draft", "organize"],
+      }), true;
+    }
+    if (path === "/api/account/mcp-direct-send" && req.method === "POST") {
+      const sessionCtx = requireHumanSessionContext(req, res);
+      if (!sessionCtx) return true;
+      if (requireVerification && !sessionCtx.user.verified) return json(res, 401, { error: "unauthorized" }), true;
+      const input = await body(req);
+      const updated = setMcpDirectSendEnabled(sessionCtx.user.id, input.enabled);
+      if (!updated.ok) return json(res, updated.status, { error: updated.error, message: updated.message }), true;
+      return json(res, 200, updated), true;
     }
     if (path === "/api/account/sessions" && req.method === "GET") {
       const ipLimit = authRateLimiter.check(`sessions:ip:${ip}`, 60, 15 * 60 * 1000);
@@ -2524,7 +2796,11 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
     if (path === "/api/account/mailboxes" && req.method === "GET") {
       const listed = listUserMailboxConnections(user.id);
       if (!listed.ok) return json(res, listed.status, { error: listed.error, message: listed.message }), true;
-      return json(res, listed.status, { mailboxes: listed.value.mailboxes, oauth: listed.value.oauth }), true;
+      return json(res, listed.status, {
+        mailboxes: listed.value.mailboxes,
+        oauth: listed.value.oauth,
+        shared: listSharedMailboxConnections(user.id),
+      }), true;
     }
     if (path === "/api/account/oauth/status" && req.method === "GET") {
       return json(res, 200, oauthProviderStatus()), true;
@@ -2543,6 +2819,13 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
       if (!updated.ok) return json(res, updated.status, { error: updated.error, message: updated.message }), true;
       return json(res, updated.status, updated.value), true;
     }
+    const signatureMatch = path.match(/^\/api\/account\/mailboxes\/([^/]+)\/signature$/);
+    if (signatureMatch && req.method === "POST") {
+      const input = await body(req);
+      const updated = setMailboxConnectionSignature(user.id, decodeURIComponent(signatureMatch[1]), input);
+      if (!updated.ok) return json(res, updated.status, { error: updated.error, message: updated.message }), true;
+      return json(res, updated.status, updated.value), true;
+    }
     const revoke = path.match(/^\/api\/account\/mailboxes\/([^/]+)$/);
     if (revoke && req.method === "DELETE") {
       const deleted = deleteMailboxConnection(user.id, decodeURIComponent(revoke[1]));
@@ -2555,11 +2838,11 @@ export async function accountRoutes(req: IncomingMessage, res: ServerResponse, p
     }
     if (path === "/api/account/access-config" && req.method === "GET") {
       if (requireVerification && !user.verified) return json(res, 401, { error: "unauthorized" }), true;
-      return json(res, 200, accessConfigBody(req, loadOrIssueAccessToken(user.id))), true;
+      return json(res, 200, accessConfigBody(req, user.id, loadOrIssueAccessToken(user.id))), true;
     }
     if (path === "/api/account/access-config/rotate" && req.method === "POST") {
       if (requireVerification && !user.verified) return json(res, 401, { error: "unauthorized" }), true;
-      return json(res, 200, accessConfigBody(req, rotateAccessToken(user.id))), true;
+      return json(res, 200, accessConfigBody(req, user.id, rotateAccessToken(user.id))), true;
     }
     if (path === "/api/account/access-tokens" && req.method === "GET") {
       return json(res, 200, { tokens: listNamedTokens(user.id) }), true;

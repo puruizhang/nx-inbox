@@ -5,34 +5,49 @@ import AuthShell from "./AuthShell.vue";
 
 const email = ref("");
 const code = ref("");
+const testCode = ref("");
 const password = ref("");
 const sent = ref(false);
 const message = ref("");
 const error = ref("");
+const busy = ref(false);
 
 async function request() {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = "";
+  message.value = "";
   try {
     const r = await api<{ message: string; testCode?: string }>("/api/auth/forgot", {
       method: "POST",
       body: JSON.stringify({ email: email.value }),
     });
     message.value = r.message;
+    testCode.value = r.testCode ?? "";
     code.value = r.testCode ?? "";
     sent.value = true;
   } catch (e) {
     error.value = (e as Error).message;
+  } finally {
+    busy.value = false;
   }
 }
 
 async function reset() {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = "";
   try {
     await api("/api/auth/reset", {
       method: "POST",
       body: JSON.stringify({ email: email.value, code: code.value, password: password.value }),
     });
+    testCode.value = "";
     message.value = "密码已重置，请返回登录";
   } catch (e) {
     error.value = (e as Error).message;
+  } finally {
+    busy.value = false;
   }
 }
 </script>
@@ -54,10 +69,10 @@ async function reset() {
         </label>
       </template>
       <p v-if="message" class="hint" role="status" aria-live="polite">
-        {{ message }}<span v-if="code"> 测试模式重置码：{{ code }}</span>
+        {{ message }}<span v-if="testCode"> 测试模式重置码：{{ testCode }}</span>
       </p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
-      <button class="primary">{{ sent ? "设置新密码" : "发送重置指引" }}</button>
+      <button class="primary" :disabled="busy">{{ busy ? "正在提交…" : sent ? "设置新密码" : "发送重置指引" }}</button>
     </form>
     <router-link to="/login">返回登录</router-link>
   </AuthShell>

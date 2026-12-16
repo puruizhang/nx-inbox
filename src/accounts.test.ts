@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import Database from "better-sqlite3";
 import { ImapSmtpProvider, ProviderRegistry } from "./providers.js";
+import { resetSecurityState } from "./security.js";
+import { setSystemTransportFactory } from "./system-mail.js";
 
 const originalListMailboxes = ImapSmtpProvider.prototype.listMailboxes;
 
@@ -69,6 +71,7 @@ function routeCaller(route: typeof import("./accounts.js").accountRoutes, fallba
   return async (init: { method?: string; url: string; headers?: Record<string, string>; body?: unknown }): Promise<RouteResponse> => {
     let text = "";
     const response = {
+      setHeader() {},
       writeHead(status: number) {
         this.status = status;
       },
@@ -557,5 +560,331 @@ test("named tokens are revealed once, never gain send, and cannot bind someone e
       accounts.accountBearerIdentity({ headers: { authorization: `Bearer ${created.body.secret}` } } as never),
       null,
     );
+  });
+});
+
+test("per-user mcp direct send defaults off, requires human session, and toggles all tokens for that user only", async () => {
+  await withFreshAccounts("mcp-direct-send", async (accounts) => {
+    const database = new Database(process.env.NX_INBOX_AUTH_PATH!);
+    seedUser(database, "user-a", "a@example.invalid");
+    seedUser(database, "user-b", "b@example.invalid");
+    seedMailbox(database, "a-one", "user-a", "a@example.invalid");
+    seedMailbox(database, "b-one", "user-b", "b@example.invalid");
+    database.close();
+    const call = routeCaller(accounts.accountRoutes, new ProviderRegistry([], false, false));
+    const cookieA = { cookie: "nx_inbox_session=session-a" };
+    const cookieB = { cookie: "nx_inbox_session=session-b" };
+
+    const cfgA0 = await call({ url: "/api/account/access-config", headers: cookieA });
+    assert.equal(cfgA0.status, 200);
+    assert.equal(cfgA0.body.mcpDirectSend, false);
+    assert.deepEqual(cfgA0.body.scopes, ["read", "draft", "organize"]);
+    const personalA = String(cfgA0.body.accessToken);
+
+    const cfgB0 = await call({ url: "/api/account/access-config", headers: cookieB });
+    assert.equal(cfgB0.status, 200);
+    assert.equal(cfgB0.body.mcpDirectSend, false);
+    const personalB = String(cfgB0.body.accessToken);
+
+    const namedReadonlyA = await call({
+      method: "POST",
+      url: "/api/account/access-tokens",
+      headers: cookieA,
+      body: { name: "A只读", profile: "readonly", mailboxIds: ["a-one"] },
+    });
+    const namedDraftA = await call({
+      method: "POST",
+      url: "/api/account/access-tokens",
+      headers: cookieA,
+      body: { name: "A草稿", profile: "draft", mailboxIds: ["a-one"] },
+    });
+    const namedDraftB = await call({
+      method: "POST",
+      url: "/api/account/access-tokens",
+      headers: cookieB,
+      body: { name: "B草稿", profile: "draft", mailboxIds: ["b-one"] },
+    });
+    assert.equal(namedReadonlyA.status, 201);
+    assert.equal(namedDraftA.status, 201);
+    assert.equal(namedDraftB.status, 201);
+
+    const statusA0 = await call({ url: "/api/account/mcp-direct-send", headers: cookieA });
+    assert.equal(statusA0.status, 200);
+    assert.equal(statusA0.body.mcpDirectSend, false);
+
+    // Bearer tokens must be rejected even if paired with a cookie
+    for (const headers of [
+      { authorization: `Bearer ${personalA}` },
+      { authorization: `Bearer ${personalA}`, ...cookieA },
+      { authorization: `Bearer ${namedDraftA.body.secret}` },
+    ]) {
+      const blocked = await call({
+        method: "POST",
+        url: "/api/account/mcp-direct-send",
+        headers,
+        body: { enabled: true },
+      });
+      assert.equal(blocked.status, 403);
+      assert.equal(blocked.body.error, "session_required");
+    }
+
+    const bad = await call({
+      method: "POST",
+      url: "/api/account/mcp-direct-send",
+      headers: cookieA,
+      body: { enabled: "true" },
+    });
+    assert.equal(bad.status, 400);
+
+    const enabledA = await call({
+      method: "POST",
+      url: "/api/account/mcp-direct-send",
+      headers: cookieA,
+      body: { enabled: true },
+    });
+    assert.equal(enabledA.status, 200);
+    assert.equal(enabledA.body.mcpDirectSend, true);
+    assert.deepEqual(enabledA.body.scopes, ["read", "draft", "organize", "send"]);
+
+    const cfgA1 = await call({ url: "/api/account/access-config", headers: cookieA });
+    assert.equal(cfgA1.body.mcpDirectSend, true);
+    assert.deepEqual(cfgA1.body.scopes, ["read", "draft", "organize", "send"]);
+
+    assert.equal(
+      accounts.accountBearerIdentity({ headers: { authorization: `Bearer ${personalA}` } } as never)?.scopes.has("send"),
+      true,
+    );
+    assert.equal(
+      accounts.accountBearerIdentity({ headers: { authorization: `Bearer ${namedReadonlyA.body.secret}` } } as never)?.scopes.has("send"),
+      true,
+    );
+    assert.equal(
+      accounts.accountBearerIdentity({ headers: { authorization: `Bearer ${namedDraftA.body.secret}` } } as never)?.scopes.has("send"),
+      true,
+    );
+
+    // User B stays unaffected
+    assert.equal(
+      accounts.accountBearerIdentity({ headers: { authorization: `Bearer ${personalB}` } } as never)?.scopes.has("send"),
+      false,
+    );
+    assert.equal(
+      accounts.accountBearerIdentity({ headers: { authorization: `Bearer ${namedDraftB.body.secret}` } } as never)?.scopes.has("send"),
+      false,
+    );
+
+    const disabledA = await call({
+      method: "POST",
+      url: "/api/account/mcp-direct-send",
+      headers: cookieA,
+      body: { enabled: false },
+    });
+    assert.equal(disabledA.status, 200);
+    assert.equal(disabledA.body.mcpDirectSend, false);
+    assert.equal(
+      accounts.accountBearerIdentity({ headers: { authorization: `Bearer ${personalA}` } } as never)?.scopes.has("send"),
+      false,
+    );
+    assert.equal(
+      accounts.accountBearerIdentity({ headers: { authorization: `Bearer ${namedDraftA.body.secret}` } } as never)?.scopes.has("send"),
+      false,
+    );
+  });
+});
+
+test("verify/resend issues fresh OTP, clears failure tracker, respects rate limits, and reset marks unverified users verified", async () => {
+  const prevReq = process.env.NX_INBOX_REQUIRE_EMAIL_VERIFICATION;
+  const prevSignupMode = process.env.NX_INBOX_SIGNUP_MODE;
+  const prevSmtpHost = process.env.SMTP_HOST;
+  const prevSmtpPort = process.env.SMTP_PORT;
+  const prevSmtpUser = process.env.SMTP_USER;
+  const prevSmtpPass = process.env.SMTP_PASS;
+  const prevSmtpFrom = process.env.SMTP_FROM;
+  resetSecurityState();
+  try {
+    process.env.NX_INBOX_REQUIRE_EMAIL_VERIFICATION = "true";
+    process.env.NX_INBOX_SIGNUP_MODE = "test";
+    await withFreshAccounts("verify-resend", async (accounts) => {
+      const call = routeCaller(accounts.accountRoutes, new ProviderRegistry([], false, false));
+      const signup = await call({
+        method: "POST",
+        url: "/api/auth/signup",
+        body: { email: "Unverified@Example.test", password: "password123", terms: true },
+      });
+      assert.equal(signup.status, 201);
+      const firstCode = String(signup.body.testCode);
+      assert.match(firstCode, /^\d{6}$/);
+
+      // 4 failed attempts (one short of invalidation, leaving failure count at 4)
+      for (let i = 0; i < 4; i++) {
+        const bad = await call({
+          method: "POST",
+          url: "/api/auth/verify",
+          body: { email: "unverified@example.test", code: "000000" },
+        });
+        assert.equal(bad.status, 400);
+      }
+
+      // Resend clears failure counter and issues a fresh OTP
+      const resent = await call({
+        method: "POST",
+        url: "/api/auth/verify/resend",
+        body: { email: "unverified@example.test" },
+      });
+      assert.equal(resent.status, 200);
+      assert.equal(resent.body.ok, true);
+      const secondCode = String(resent.body.testCode);
+      assert.match(secondCode, /^\d{6}$/);
+
+      // Non-test mode delivers system mail and hides testCode
+      delete process.env.NX_INBOX_SIGNUP_MODE;
+      process.env.SMTP_HOST = "smtp.example.test";
+      process.env.SMTP_PORT = "587";
+      process.env.SMTP_USER = "sys@example.test";
+      process.env.SMTP_PASS = "sys-pass";
+      process.env.SMTP_FROM = "sys@example.test";
+      const sentCodes: string[] = [];
+      setSystemTransportFactory(() => async (mail) => {
+        const match = mail.text.match(/\d{6}/);
+        if (match) sentCodes.push(match[0]);
+        return { providerMessageId: "sys-1" };
+      });
+      const mailResent = await call({
+        method: "POST",
+        url: "/api/auth/verify/resend",
+        body: { email: "unverified@example.test" },
+      });
+      assert.equal(mailResent.status, 200);
+      assert.equal("testCode" in mailResent.body, false);
+      assert.equal(sentCodes.length, 1);
+
+      // Verify succeeds with the freshly emailed code
+      process.env.NX_INBOX_SIGNUP_MODE = "test";
+      const verified = await call({
+        method: "POST",
+        url: "/api/auth/verify",
+        body: { email: "unverified@example.test", code: sentCodes[0] },
+      });
+      assert.equal(verified.status, 200);
+
+      // Unknown or already-verified emails return identical generic 200 with no testCode or mail
+      const unknownResend = await call({
+        method: "POST",
+        url: "/api/auth/verify/resend",
+        body: { email: "nobody@example.test" },
+      });
+      assert.equal(unknownResend.status, 200);
+      assert.equal("testCode" in unknownResend.body, false);
+
+      const alreadyVerifiedResend = await call({
+        method: "POST",
+        url: "/api/auth/verify/resend",
+        body: { email: "unverified@example.test" },
+      });
+      assert.equal(alreadyVerifiedResend.status, 200);
+      assert.equal("testCode" in alreadyVerifiedResend.body, false);
+      assert.equal(sentCodes.length, 1);
+
+      // Email rate limit (5/15m) triggers 429 on 6th request for same email
+      for (let i = 0; i < 5; i++) {
+        const res = await call({
+          method: "POST",
+          url: "/api/auth/verify/resend",
+          body: { email: "ratelimited@example.test" },
+        });
+        assert.equal(res.status, 200);
+      }
+      const rateLimited = await call({
+        method: "POST",
+        url: "/api/auth/verify/resend",
+        body: { email: "ratelimited@example.test" },
+      });
+      assert.equal(rateLimited.status, 429);
+
+      // Unverified account resetting password becomes verified and can log in
+      resetSecurityState();
+      const s2 = await call({
+        method: "POST",
+        url: "/api/auth/signup",
+        body: { email: "resetverify@example.test", password: "password123", terms: true },
+      });
+      assert.equal(s2.status, 201);
+      const forgot = await call({
+        method: "POST",
+        url: "/api/auth/forgot",
+        body: { email: "resetverify@example.test" },
+      });
+      assert.equal(forgot.status, 200);
+      const reset = await call({
+        method: "POST",
+        url: "/api/auth/reset",
+        body: { email: "resetverify@example.test", code: forgot.body.testCode, password: "newpassword123" },
+      });
+      assert.equal(reset.status, 200);
+      const login = await call({
+        method: "POST",
+        url: "/api/auth/login",
+        body: { email: "resetverify@example.test", password: "newpassword123" },
+      });
+      assert.equal(login.status, 200);
+      assert.ok(accounts.findUserIdByEmail("  RESETVERIFY@EXAMPLE.TEST "));
+      assert.equal(accounts.findUserIdByEmail("missing@example.test"), null);
+    });
+  } finally {
+    setSystemTransportFactory(null);
+    resetSecurityState();
+    if (prevReq === undefined) delete process.env.NX_INBOX_REQUIRE_EMAIL_VERIFICATION;
+    else process.env.NX_INBOX_REQUIRE_EMAIL_VERIFICATION = prevReq;
+    if (prevSignupMode === undefined) delete process.env.NX_INBOX_SIGNUP_MODE;
+    else process.env.NX_INBOX_SIGNUP_MODE = prevSignupMode;
+    if (prevSmtpHost === undefined) delete process.env.SMTP_HOST;
+    else process.env.SMTP_HOST = prevSmtpHost;
+    if (prevSmtpPort === undefined) delete process.env.SMTP_PORT;
+    else process.env.SMTP_PORT = prevSmtpPort;
+    if (prevSmtpUser === undefined) delete process.env.SMTP_USER;
+    else process.env.SMTP_USER = prevSmtpUser;
+    if (prevSmtpPass === undefined) delete process.env.SMTP_PASS;
+    else process.env.SMTP_PASS = prevSmtpPass;
+    if (prevSmtpFrom === undefined) delete process.env.SMTP_FROM;
+    else process.env.SMTP_FROM = prevSmtpFrom;
+  }
+});
+
+test("setMailboxConnectionEnabled preserves error and needs_reauth statuses when enabling", async () => {
+  await withFreshAccounts("preserve-status", async (accounts) => {
+    const database = new Database(process.env.NX_INBOX_AUTH_PATH!);
+    seedUser(database, "user-a", "a@example.invalid");
+    seedMailbox(database, "imap-err", "user-a", "err@example.invalid", {
+      status: "error",
+      last_error: "IMAP connection or authentication failed",
+    });
+    database.prepare(
+      "INSERT INTO user_oauth_connections (id,user_id,provider,address,refresh_token_cipher,scope,status,enabled,last_error,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+    ).run("oauth-reauth", "user-a", "google", "oauth@example.invalid", "cipher", "", "needs_reauth", 1, "expired", "", "");
+    database.close();
+
+    const imapDirect = accounts.setMailboxConnectionEnabled("user-a", "imap-err", true);
+    assert.equal(imapDirect.ok, true);
+    if (imapDirect.ok) assert.equal(imapDirect.value.status, "error");
+
+    const imapDisabled = accounts.setMailboxConnectionEnabled("user-a", "imap-err", false);
+    assert.equal(imapDisabled.ok, true);
+    if (imapDisabled.ok) assert.equal(imapDisabled.value.status, "disabled");
+
+    const imapReenabled = accounts.setMailboxConnectionEnabled("user-a", "imap-err", true);
+    assert.equal(imapReenabled.ok, true);
+    if (imapReenabled.ok) assert.equal(imapReenabled.value.status, "error");
+
+    const oauthDirect = accounts.setMailboxConnectionEnabled("user-a", "oauth-reauth", true);
+    assert.equal(oauthDirect.ok, true);
+    if (oauthDirect.ok) assert.equal(oauthDirect.value.status, "needs_reauth");
+
+    const oauthDisabled = accounts.setMailboxConnectionEnabled("user-a", "oauth-reauth", false);
+    assert.equal(oauthDisabled.ok, true);
+    if (oauthDisabled.ok) assert.equal(oauthDisabled.value.status, "disabled");
+
+    const oauthReenabled = accounts.setMailboxConnectionEnabled("user-a", "oauth-reauth", true);
+    assert.equal(oauthReenabled.ok, true);
+    if (oauthReenabled.ok) assert.equal(oauthReenabled.value.status, "needs_reauth");
   });
 });

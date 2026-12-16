@@ -1,6 +1,22 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { folderRoleFor, GmailProvider, ImapSmtpProvider, inspectImapBodyStructure, MailboxActionError, OutlookProvider, ProviderRegistry, type Provider } from "./providers.js";
+import {
+  assertSafeMailHeaders,
+  buildReplyHeaders,
+  buildSentCopyRaw,
+  folderRoleFor,
+  GmailProvider,
+  ImapSmtpProvider,
+  inspectImapBodyStructure,
+  MailboxActionError,
+  normalizeMessageId,
+  OutlookProvider,
+  parseHeaderBlock,
+  parseMessageIdList,
+  ProviderRegistry,
+  type OutgoingMail,
+  type Provider,
+} from "./providers.js";
 
 const keys = [
   "NX_INBOX_IMAP_HOST",
@@ -20,7 +36,7 @@ type FakeOrganizeClient = {
   usable: boolean;
   connect(): Promise<void>;
   logout(): Promise<void>;
-  list(): Promise<Array<{ path: string; name?: string }>>;
+  list(): Promise<Array<{ path: string; name?: string; specialUse?: string }>>;
   getMailboxLock(path: string): Promise<{ release(): void }>;
   messageFlagsAdd(range: string, flags: string[], options?: { uid?: boolean }): Promise<boolean>;
   messageMove(range: string, destination: string, options?: { uid?: boolean }): Promise<boolean>;
@@ -618,4 +634,492 @@ test("inspectImapBodyStructure separates body parts from large attachments and f
     childNodes: [{ part: "1", type: "text/plain", size: 120 }],
   });
   assert.equal(signed.fallbackToSource, true);
+});
+
+test("RFC 5322 reply header helpers build deduplicated, bounded, injection-safe threading headers", () => {
+  assert.equal(normalizeMessageId("  <msg-1@example.test>  "), "<msg-1@example.test>");
+  assert.equal(normalizeMessageId("bare-id@example.test"), "<bare-id@example.test>");
+  assert.equal(normalizeMessageId("<bad\r\n@example.test>"), undefined);
+  assert.equal(normalizeMessageId("not-a-message-id"), undefined);
+
+  const parsedHeaders = parseHeaderBlock(
+    Buffer.from(
+      "Message-ID: <m2@example.test>\r\n" +
+        "References: <m0@example.test>\r\n" +
+        " <m1@example.test>\r\n" +
+        "In-Reply-To: <m1@example.test>\r\n",
+      "utf8",
+    ),
+  );
+  assert.equal(parsedHeaders.get("message-id"), "<m2@example.test>");
+  assert.deepEqual(parseMessageIdList(parsedHeaders.get("references")), [
+    "<m0@example.test>",
+    "<m1@example.test>",
+  ]);
+
+  const built = buildReplyHeaders({
+    internetMessageId: "<m2@example.test>",
+    references: ["<m0@example.test>", "<m1@example.test>"],
+  });
+  assert.equal(built.inReplyTo, "<m2@example.test>");
+  assert.deepEqual(built.references, ["<m0@example.test>", "<m1@example.test>", "<m2@example.test>"]);
+
+  const fromInReplyTo = buildReplyHeaders({
+    internetMessageId: "<m2@example.test>",
+    inReplyTo: "<m1@example.test>",
+  });
+  assert.deepEqual(fromInReplyTo.references, ["<m1@example.test>", "<m2@example.test>"]);
+
+  const deepRefs = Array.from({ length: 25 }, (_, i) => `<ref-${i}@example.test>`);
+  const capped = buildReplyHeaders({
+    internetMessageId: "<latest@example.test>",
+    references: deepRefs,
+  });
+  assert.equal(capped.references?.length, 20);
+  assert.equal(capped.references?.[0], "<ref-0@example.test>");
+  assert.equal(capped.references?.at(-1), "<latest@example.test>");
+
+  const safeMail: OutgoingMail = {
+    from: "me@example.test",
+    to: ["you@example.test"],
+    cc: [],
+    bcc: [],
+    subject: "Re: hi",
+    text: "reply",
+    inReplyTo: "<m2@example.test>",
+    references: ["<m1@example.test>", "<m2@example.test>"],
+  };
+  assert.doesNotThrow(() => assertSafeMailHeaders(safeMail));
+  assert.throws(
+    () => assertSafeMailHeaders({ ...safeMail, inReplyTo: "<m2@example.test>\r\nBcc: evil@example.test" }),
+    /control characters/,
+  );
+  assert.throws(
+    () => assertSafeMailHeaders({ ...safeMail, references: ["<m1@example.test>\nBcc: evil@example.test"] }),
+    /control characters/,
+  );
+
+  const rawSent = buildSentCopyRaw(safeMail, "<sent-42@smtp.example.test>");
+  assert.match(rawSent, /Message-ID: <sent-42@smtp\.example\.test>\r\n/);
+  assert.match(rawSent, /In-Reply-To: <m2@example\.test>\r\n/);
+  assert.match(rawSent, /References: <m1@example\.test> <m2@example\.test>\r\n/);
+});
+
+test("ImapSmtpProvider.read extracts threading headers on both full-source and fast paths, and listThread links by In-Reply-To", async () => {
+  const rawSource = Buffer.from(
+    [
+      "From: Alice <alice@example.test>",
+      "To: Owner <owner@example.test>",
+      "Subject: Original Thread",
+      "Message-ID: <orig-10@example.test>",
+      "In-Reply-To: <root-1@example.test>",
+      "References: <root-0@example.test> <root-1@example.test>",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "Hello from original message.",
+    ].join("\r\n"),
+    "utf8",
+  );
+  const fastHeaders = Buffer.from(
+    [
+      "Message-ID: <fast-20@example.test>",
+      "In-Reply-To: <orig-10@example.test>",
+      "References: <root-0@example.test>",
+      " <orig-10@example.test>",
+      "",
+    ].join("\r\n"),
+    "utf8",
+  );
+  const sentCopies: Array<{ path: string; raw: string }> = [];
+  const prototype = ImapSmtpProvider.prototype as unknown as {
+    createClient: () => unknown;
+  };
+  prototype.createClient = () => ({
+    usable: true,
+    connect: async () => {},
+    logout: async () => {},
+    list: async () => [
+      { path: "INBOX", specialUse: "\\Inbox" },
+      { path: "Sent", specialUse: "\\Sent" },
+    ],
+    getMailboxLock: async () => ({ release() {} }),
+    fetchOne: async (uid: string, query: Record<string, unknown>) => {
+      if (uid === "10") {
+        if (query.bodyStructure) {
+          return {
+            uid: 10,
+            size: rawSource.length,
+            flags: new Set<string>(),
+            internalDate: new Date("2026-12-01T00:00:00Z"),
+            envelope: {
+              subject: "Original Thread",
+              from: [{ address: "alice@example.test" }],
+              to: [{ address: "owner@example.test" }],
+              messageId: "<orig-10@example.test>",
+              inReplyTo: "<root-1@example.test>",
+            },
+            bodyStructure: { part: "1", type: "text/plain", size: 100 },
+          };
+        }
+        return {
+          uid: 10,
+          source: rawSource,
+          flags: new Set<string>(),
+          internalDate: new Date("2026-12-01T00:00:00Z"),
+          envelope: {
+            subject: "Original Thread",
+            messageId: "<orig-10@example.test>",
+            inReplyTo: "<root-1@example.test>",
+          },
+        };
+      }
+      if (uid === "20") {
+        if (query.bodyStructure) {
+          return {
+            uid: 20,
+            size: 128 * 1024,
+            flags: new Set<string>(),
+            internalDate: new Date("2026-12-02T00:00:00Z"),
+            headers: fastHeaders,
+            envelope: {
+              subject: "Renamed Subject Reply",
+              from: [{ address: "bob@example.test" }],
+              to: [{ address: "owner@example.test" }],
+              messageId: "<fast-20@example.test>",
+              inReplyTo: "<orig-10@example.test>",
+            },
+            bodyStructure: {
+              type: "multipart/mixed",
+              childNodes: [
+                { part: "1", type: "text/plain", size: 120 },
+                { part: "2", type: "application/pdf", disposition: "attachment", dispositionParameters: { filename: "big.pdf" }, size: 120_000 },
+              ],
+            },
+          };
+        }
+        return {
+          uid: 20,
+          bodyParts: new Map<string, Buffer>([
+            ["1", Buffer.from("Fast path body", "utf8")],
+            ["1.mime", Buffer.from("Content-Type: text/plain; charset=utf-8\r\n", "utf8")],
+          ]),
+        };
+      }
+      return null;
+    },
+    search: async (query: Record<string, unknown>) => (query.header ? [] : [10, 20]),
+    fetch: async function* () {
+      yield {
+        uid: 10,
+        flags: new Set<string>(),
+        internalDate: new Date("2026-12-01T00:00:00Z"),
+        envelope: {
+          subject: "Original Thread",
+          from: [{ address: "alice@example.test" }],
+          messageId: "<orig-10@example.test>",
+        },
+      };
+      yield {
+        uid: 20,
+        flags: new Set<string>(),
+        internalDate: new Date("2026-12-02T00:00:00Z"),
+        envelope: {
+          subject: "Completely Different Follow-up Subject",
+          from: [{ address: "owner@example.test" }],
+          messageId: "<fast-20@example.test>",
+          inReplyTo: "<orig-10@example.test>",
+        },
+      };
+    },
+    append: async (path: string, raw: string) => {
+      sentCopies.push({ path, raw });
+    },
+  });
+
+  const provider = new ImapSmtpProvider({
+    host: "imap.example.invalid",
+    port: 993,
+    user: "owner@example.test",
+    pass: "test-pass",
+    idPrefix: "imap-conn",
+    address: "owner@example.test",
+    smtpHost: "smtp.example.test",
+    smtpPort: 465,
+  });
+  const inboxId = `imap-conn-${Buffer.from("INBOX").toString("base64url")}`;
+
+  const fullMsg = await provider.read("imap-conn-msg-10", inboxId);
+  assert.equal(fullMsg?.internetMessageId, "<orig-10@example.test>");
+  assert.equal(fullMsg?.inReplyTo, "<root-1@example.test>");
+  assert.deepEqual(fullMsg?.references, ["<root-0@example.test>", "<root-1@example.test>"]);
+
+  const fastMsg = await provider.read("imap-conn-msg-20", inboxId);
+  assert.equal(fastMsg?.internetMessageId, "<fast-20@example.test>");
+  assert.equal(fastMsg?.inReplyTo, "<orig-10@example.test>");
+  assert.deepEqual(fastMsg?.references, ["<root-0@example.test>", "<orig-10@example.test>"]);
+
+  const thread = await provider.listThread("imap-conn-msg-10", inboxId);
+  assert.deepEqual(
+    thread.map((item) => item.id),
+    ["imap-conn-msg-10", "imap-conn-msg-20"],
+  );
+
+  const captured: OutgoingMail[] = [];
+  const transport = provider.smtpTransport(() => async (mail) => {
+    captured.push(mail);
+    return { providerMessageId: "<reply-sent-99@smtp.example.test>" };
+  });
+  assert.ok(transport);
+  await transport({
+    from: "owner@example.test",
+    to: ["alice@example.test"],
+    cc: [],
+    bcc: [],
+    subject: "Re: Original Thread",
+    text: "Threading reply body",
+    inReplyTo: "<orig-10@example.test>",
+    references: ["<root-0@example.test>", "<root-1@example.test>", "<orig-10@example.test>"],
+  });
+  assert.equal(captured[0]?.inReplyTo, "<orig-10@example.test>");
+  assert.equal(sentCopies.length, 1);
+  assert.match(sentCopies[0]!.raw, /Message-ID: <reply-sent-99@smtp\.example\.test>/);
+  assert.match(sentCopies[0]!.raw, /In-Reply-To: <orig-10@example\.test>/);
+  assert.match(
+    sentCopies[0]!.raw,
+    /References: <root-0@example\.test> <root-1@example\.test> <orig-10@example\.test>/,
+  );
+});
+
+test("ImapSmtpProvider aligns read and downloadAttachment indices when inline unnamed parts precede attachments", async () => {
+  const rawWithInlineAndNamed = Buffer.from(
+    [
+      "From: Alice <alice@example.test>",
+      "To: Owner <owner@example.test>",
+      "Subject: Inline and Attachments",
+      "Message-ID: <inline-1@example.test>",
+      "MIME-Version: 1.0",
+      'Content-Type: multipart/mixed; boundary="mix-1"',
+      "",
+      "--mix-1",
+      "Content-Type: text/html; charset=utf-8",
+      "",
+      '<p>Hello <img src="cid:cid1"></p>',
+      "--mix-1",
+      "Content-Type: image/png",
+      "Content-ID: <cid1>",
+      "Content-Disposition: inline",
+      "Content-Transfer-Encoding: base64",
+      "",
+      Buffer.from("inline-unnamed-bytes").toString("base64"),
+      "--mix-1",
+      'Content-Type: image/png; name="logo.png"',
+      "Content-ID: <cid2>",
+      'Content-Disposition: inline; filename="logo.png"',
+      "Content-Transfer-Encoding: base64",
+      "",
+      Buffer.from("logo-bytes").toString("base64"),
+      "--mix-1",
+      'Content-Type: application/pdf; name="report.pdf"',
+      'Content-Disposition: attachment; filename="report.pdf"',
+      "Content-Transfer-Encoding: base64",
+      "",
+      Buffer.from("pdf-bytes").toString("base64"),
+      "--mix-1--",
+      "",
+    ].join("\r\n"),
+    "utf8",
+  );
+
+  let useFastPath = true;
+  installFakeClient(() => ({
+    usable: true,
+    connect: async () => {},
+    logout: async () => {},
+    list: async () => [{ path: "INBOX" }],
+    getMailboxLock: async () => ({ release() {} }),
+    messageFlagsAdd: async () => true,
+    messageMove: async () => true,
+    fetchOne: async (_uid: string, query: Record<string, unknown>) => {
+      if (useFastPath && query.bodyStructure) {
+        return {
+          uid: 50,
+          size: 100_000,
+          flags: new Set<string>(),
+          internalDate: new Date("2026-12-01T00:00:00Z"),
+          envelope: { subject: "Inline and Attachments", from: [{ address: "alice@example.test" }] },
+          bodyStructure: {
+            type: "multipart/mixed",
+            childNodes: [
+              { part: "1", type: "text/html", size: 40 },
+              { part: "2", type: "image/png", disposition: "inline", size: 40 },
+              { part: "3", type: "image/png", disposition: "inline", dispositionParameters: { filename: "logo.png" }, size: 40 },
+              { part: "4", type: "application/pdf", disposition: "attachment", dispositionParameters: { filename: "report.pdf" }, size: 40 },
+            ],
+          },
+        };
+      }
+      if (useFastPath && query.bodyParts) {
+        return {
+          uid: 50,
+          bodyParts: new Map<string, Buffer>([
+            ["1", Buffer.from('<p>Hello <img src="cid:cid1"></p>', "utf8")],
+            ["1.mime", Buffer.from("Content-Type: text/html; charset=utf-8\r\n", "utf8")],
+          ]),
+        };
+      }
+      return {
+        uid: 50,
+        source: rawWithInlineAndNamed,
+        flags: new Set<string>(),
+        internalDate: new Date("2026-12-01T00:00:00Z"),
+        envelope: { subject: "Inline and Attachments", from: [{ address: "alice@example.test" }] },
+      };
+    },
+  }) as unknown as FakeOrganizeClient);
+
+  const provider = configuredProvider();
+  const inboxId = `mx-${Buffer.from("INBOX").toString("base64url")}`;
+
+  const fastMsg = await provider.read("mx-msg-50", inboxId);
+  assert.deepEqual(fastMsg?.attachments?.map((a) => ({ name: a.name, index: a.index })), [
+    { name: "logo.png", index: 0 },
+    { name: "report.pdf", index: 1 },
+  ]);
+
+  useFastPath = false;
+  const fullMsg = await provider.read("mx-msg-50", inboxId);
+  assert.deepEqual(fullMsg?.attachments?.map((a) => ({ name: a.name, index: a.index })), [
+    { name: "logo.png", index: 0 },
+    { name: "report.pdf", index: 1 },
+  ]);
+
+  const att0 = await provider.downloadAttachment("mx-msg-50", inboxId, 0);
+  const att1 = await provider.downloadAttachment("mx-msg-50", inboxId, 1);
+  assert.equal(att0?.name, "logo.png");
+  assert.equal(att0?.content.toString(), "logo-bytes");
+  assert.equal(att1?.name, "report.pdf");
+  assert.equal(att1?.content.toString(), "pdf-bytes");
+  assert.equal(await provider.downloadAttachment("mx-msg-50", inboxId, 2), null);
+});
+
+test("organize prefers specialUse and localized folders before English fallback names", async () => {
+  const moves: Array<{ uid: string; destination: string }> = [];
+  installFakeClient(() => ({
+    usable: true,
+    connect: async () => {},
+    logout: async () => {},
+    list: async () => [
+      { path: "INBOX", specialUse: "\\Inbox" },
+      { path: "[Gmail]/All Mail", specialUse: "\\Archive" },
+      { path: "垃圾邮件" },
+      { path: "Archive" },
+      { path: "Junk" },
+    ],
+    getMailboxLock: async () => ({ release() {} }),
+    messageFlagsAdd: async () => true,
+    messageMove: async (range: string, destination: string) => {
+      moves.push({ uid: range, destination });
+      return true;
+    },
+  }));
+  const provider = configuredProvider();
+  const inboxId = `mx-${Buffer.from("INBOX").toString("base64url")}`;
+  await provider.organize("mx-msg-11", inboxId, "archive");
+  await provider.organize("mx-msg-11", inboxId, "junk");
+  assert.deepEqual(moves, [
+    { uid: "11", destination: "[Gmail]/All Mail" },
+    { uid: "11", destination: "垃圾邮件" },
+  ]);
+});
+
+test("listThread skips empty folders before fetch and never groups unrelated empty-subject messages by subject", async () => {
+  let fetchCalls = 0;
+  installFakeClient(() => ({
+    usable: true,
+    connect: async () => {},
+    logout: async () => {},
+    list: async () => [
+      { path: "INBOX", specialUse: "\\Inbox" },
+      { path: "Sent", specialUse: "\\Sent" },
+    ],
+    getMailboxLock: async (path: string) => ({
+      release() {},
+      path,
+    }),
+    messageFlagsAdd: async () => true,
+    messageMove: async () => true,
+    fetchOne: async () => ({
+      uid: 1,
+      envelope: { subject: "", messageId: "<no-subj-1@example.test>" },
+    }),
+    search: async () => (searchTurn++ === 0 ? [1, 2, 3] : []),
+    fetch: async function* (uids: number[]) {
+      fetchCalls += 1;
+      if (!uids.length) throw new Error("fetch should not be called with empty uid list");
+      yield {
+        uid: 1,
+        flags: new Set<string>(),
+        internalDate: new Date("2026-12-01T00:00:00Z"),
+        envelope: { subject: "", from: [{ address: "a@example.test" }], messageId: "<no-subj-1@example.test>" },
+      };
+      yield {
+        uid: 2,
+        flags: new Set<string>(),
+        internalDate: new Date("2026-12-01T01:00:00Z"),
+        envelope: { subject: "", from: [{ address: "b@example.test" }], messageId: "<no-subj-reply@example.test>", inReplyTo: "<no-subj-1@example.test>" },
+      };
+      yield {
+        uid: 3,
+        flags: new Set<string>(),
+        internalDate: new Date("2026-12-01T02:00:00Z"),
+        envelope: { subject: "", from: [{ address: "stranger@example.test" }], messageId: "<unrelated@example.test>" },
+      };
+    },
+  }) as unknown as FakeOrganizeClient);
+  let searchTurn = 0;
+
+  const provider = configuredProvider();
+  const inboxId = `mx-${Buffer.from("INBOX").toString("base64url")}`;
+  const thread = await provider.listThread("mx-msg-1", inboxId);
+  assert.equal(fetchCalls, 1);
+  assert.deepEqual(
+    thread.map((m) => m.id),
+    ["mx-msg-1", "mx-msg-2"],
+  );
+});
+
+test("buildSentCopyRaw includes text/calendar reply part with and without attachments", async () => {
+  const { simpleParser } = await import("mailparser");
+  const ics = "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nEND:VCALENDAR\r\n";
+
+  const withoutAttachments = buildSentCopyRaw({
+    from: "me@example.test",
+    to: ["org@example.test"],
+    cc: [],
+    bcc: [],
+    subject: "Accepted: Sync",
+    text: "See you there.",
+    icalendar: ics,
+  });
+  assert.match(withoutAttachments, /Content-Type: multipart\/alternative;/);
+  assert.match(withoutAttachments, /Content-Type: text\/calendar; charset=utf-8; method=REPLY/);
+  const parsedNoAtt = await simpleParser(withoutAttachments);
+  assert.equal(parsedNoAtt.text, "See you there.");
+
+  const withAttachment = buildSentCopyRaw({
+    from: "me@example.test",
+    to: ["org@example.test"],
+    cc: [],
+    bcc: [],
+    subject: "Accepted: Sync",
+    text: "See you there.",
+    icalendar: ics,
+    attachments: [{ filename: "notes.txt", contentType: "text/plain", content: Buffer.from("notes") }],
+  });
+  assert.match(withAttachment, /Content-Type: multipart\/mixed;/);
+  assert.match(withAttachment, /Content-Type: multipart\/alternative;/);
+  assert.match(withAttachment, /Content-Type: text\/calendar; charset=utf-8; method=REPLY/);
+  const parsedWithAtt = await simpleParser(withAttachment);
+  assert.equal(parsedWithAtt.text, "See you there.");
+  assert.equal(parsedWithAtt.attachments.some((a) => a.filename === "notes.txt"), true);
 });

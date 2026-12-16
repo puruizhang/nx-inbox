@@ -31,7 +31,8 @@ COPY --from=build /app/node_modules ./node_modules
 COPY package.json ./
 COPY --from=build /app/dist ./dist
 COPY --from=web-build /app/web/dist ./web/dist
-RUN mkdir -p /var/lib/nx-inbox && chown -R node:node /app /var/lib/nx-inbox && chmod 700 /var/lib/nx-inbox
+COPY deploy/backup.sh deploy/restore.sh ./deploy/
+RUN mkdir -p /var/lib/nx-inbox && chown -R node:node /app /var/lib/nx-inbox && chmod 700 /var/lib/nx-inbox && chmod 755 /app/deploy/backup.sh /app/deploy/restore.sh
 USER node
 EXPOSE 8000
 CMD ["node", "dist/server.js"]

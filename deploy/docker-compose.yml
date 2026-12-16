@@ -22,7 +22,7 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       NX_INBOX_CONFIG: /etc/nx-inbox/config.yaml
-      NX_INBOX_AUDIT_PATH: /var/lib/nx-inbox/audit.sqlite
+      NX_INBOX_AUDIT_PATH: ${NX_INBOX_AUDIT_PATH:-/var/lib/nx-inbox/audit.sqlite}
     volumes:
       # 客户自持配置；仓库只提供 config.example.yaml
       - ${NX_INBOX_CONFIG:-./config.yaml}:/etc/nx-inbox/config.yaml:ro

@@ -1,3 +1,5 @@
+import addressparser from "nodemailer/lib/addressparser/index.js";
+
 export const TOKEN_PROFILES = ["readonly", "draft", "organize"] as const;
 export type TokenProfile = (typeof TOKEN_PROFILES)[number];
 
@@ -84,6 +86,18 @@ export type AllowlistPolicy =
   | { enabled: false }
   | { enabled: true; addresses: readonly string[] };
 
+function allowlistAddress(recipient: string): string | null {
+  if (/[\r\n\0]/.test(recipient)) return null;
+  const trimmed = recipient.trim();
+  if (!trimmed) return null;
+  const parsed = addressparser(trimmed);
+  if (parsed.length !== 1 || !("address" in parsed[0]) || !parsed[0].address) return null;
+  const rawAddress = parsed[0].address.trim();
+  const display = trimmed.match(/^(?:"(?:[^"\\]|\\.)*"|[^<>";,]*)\s*<([^<>]+)>$/);
+  if (trimmed !== rawAddress && display?.[1].trim() !== rawAddress) return null;
+  return normalizeEmail(rawAddress);
+}
+
 export function allowlistRejection(
   recipients: string[],
   policy?: AllowlistPolicy,
@@ -91,7 +105,8 @@ export function allowlistRejection(
   if (!policy || !policy.enabled) return null;
   const allowed = new Set(policy.addresses.map((item) => item.trim().toLowerCase()));
   for (const recipient of recipients) {
-    if (!allowed.has(recipient.trim().toLowerCase())) return "recipient_not_allowlisted";
+    const address = allowlistAddress(recipient);
+    if (!address || !allowed.has(address)) return "recipient_not_allowlisted";
   }
   return null;
 }

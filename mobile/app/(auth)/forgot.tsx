@@ -4,6 +4,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -17,9 +18,12 @@ import { MONO_FONT, RADIUS, useTheme } from "@/theme/tokens";
 export default function ForgotPasswordScreen() {
   const palette = useTheme();
   const router = useRouter();
-  const params = useLocalSearchParams<{ baseUrl?: string }>();
+  const params = useLocalSearchParams<{ baseUrl?: string; allowInsecureLan?: string }>();
 
   const [baseUrl, setBaseUrl] = useState(params.baseUrl ?? "");
+  const [allowInsecureLan, setAllowInsecureLan] = useState(
+    params.allowInsecureLan === "1" || /^http:\/\//i.test(params.baseUrl ?? ""),
+  );
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -45,7 +49,7 @@ export default function ForgotPasswordScreen() {
     }
     setSubmitting(true);
     try {
-      const info = await probeServer(baseUrl, false);
+      const info = await probeServer(baseUrl, allowInsecureLan);
       const res = await mobileAuthApi.forgot(info.baseUrl, email.trim().toLowerCase());
       setBaseUrl(info.baseUrl);
       setMessage(res.message ?? "如果该邮箱已注册，重置验证码已发送");
@@ -69,11 +73,15 @@ export default function ForgotPasswordScreen() {
     }
     setSubmitting(true);
     try {
-      const info = await probeServer(baseUrl, false);
+      const info = await probeServer(baseUrl, allowInsecureLan);
       await mobileAuthApi.reset(info.baseUrl, email.trim().toLowerCase(), code.trim(), newPassword);
       router.replace({
         pathname: "/(auth)/login",
-        params: { serverUrl: info.baseUrl, email: email.trim().toLowerCase() },
+        params: {
+          serverUrl: info.baseUrl,
+          email: email.trim().toLowerCase(),
+          allowInsecureLan: allowInsecureLan || /^http:\/\//i.test(info.baseUrl) ? "1" : "0",
+        },
       });
     } catch (err) {
       if (err instanceof ApiError && err.status === 429) {
@@ -116,6 +124,27 @@ export default function ForgotPasswordScreen() {
               { color: palette.ink, backgroundColor: palette.surfaceSubtle, borderColor: palette.uiBorder },
             ]}
           />
+
+          <View
+            style={[
+              styles.lanRow,
+              { backgroundColor: palette.surfaceSubtle, borderColor: palette.layoutBorder },
+            ]}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.lanTitle, { color: palette.ink }]}>
+                允许局域网 HTTP（仅私网 / .ts.net）
+              </Text>
+              <Text style={[styles.lanSub, { color: palette.muted }]}>
+                公网域名仍强制 HTTPS，仅限内网自测或 Tailscale 使用
+              </Text>
+            </View>
+            <Switch
+              value={allowInsecureLan}
+              onValueChange={setAllowInsecureLan}
+              trackColor={{ false: palette.uiBorder, true: palette.warn }}
+            />
+          </View>
 
           <Text style={[styles.label, { color: palette.ink }]}>账号邮箱</Text>
           <TextInput
@@ -226,6 +255,17 @@ const styles = StyleSheet.create({
     fontSize: 15,
   },
   mono: { fontFamily: MONO_FONT, fontSize: 14 },
+  lanRow: {
+    borderRadius: RADIUS.sm,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  lanTitle: { fontSize: 13, fontWeight: "700" },
+  lanSub: { fontSize: 12, marginTop: 2 },
   okText: { fontSize: 13, fontWeight: "600" },
   error: { fontSize: 13, fontWeight: "600" },
   submitBtn: {

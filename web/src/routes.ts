@@ -12,6 +12,7 @@ export const routes: RouteRecordRaw[] = [
   { path: "/settings/tokens", component: () => import("./pages/Tokens.vue") },
   { path: "/settings/members", component: () => import("./pages/Members.vue") },
   { path: "/settings/webhooks", component: () => import("./pages/Webhooks.vue") },
+  { path: "/settings/devices", component: () => import("./pages/Devices.vue") },
   { path: "/mail", component: () => import("./pages/Inbox.vue") },
   { path: "/mail/search", component: () => import("./pages/Search.vue") },
   { path: "/mail/approvals", component: () => import("./pages/Approvals.vue") },

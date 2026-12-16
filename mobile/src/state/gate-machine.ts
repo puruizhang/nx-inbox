@@ -101,6 +101,7 @@ export type DraftGateAction =
   | { type: "SEND_DRY_RUN_OK"; draftId: DraftId }
   | { type: "SEND_SUCCESS"; draftId: DraftId; sentMailboxId?: MailboxId }
   | { type: "SEND_LOCKED"; draftId: DraftId }
+  | { type: "SEND_UNKNOWN"; draftId: DraftId }
   | { type: "REJECT_SUCCESS"; draftId: DraftId; rejectReason: RejectReason | null }
   | { type: "TICK_EXPIRED" };
 
@@ -118,6 +119,9 @@ export function draftGateReducer(state: DraftGateState, action: DraftGateAction)
     case "LOAD_SUCCESS": {
       if (action.status === "sending") {
         return { kind: "sending", draftId: action.draftId };
+      }
+      if (action.status === "send_unknown") {
+        return { kind: "send_unknown", draftId: action.draftId };
       }
       if (action.status === "sent") {
         return { kind: "sent", draftId: action.draftId, dryRun: false };
@@ -182,6 +186,9 @@ export function draftGateReducer(state: DraftGateState, action: DraftGateAction)
 
     case "SEND_LOCKED":
       return { kind: "sending", draftId: action.draftId };
+
+    case "SEND_UNKNOWN":
+      return { kind: "send_unknown", draftId: action.draftId };
 
     case "REJECT_SUCCESS":
       return {

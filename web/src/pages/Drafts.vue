@@ -5,6 +5,7 @@ import { api, type DraftSummary, type Mailbox } from "../api";
 const STATUS_OPTIONS = [
   { value: "prepared", label: "待确认" },
   { value: "sending", label: "提交中" },
+  { value: "send_unknown", label: "结果未知" },
   { value: "sent", label: "已发送" },
   { value: "rejected", label: "已拒绝" },
   { value: "expired", label: "已过期" },
@@ -30,7 +31,7 @@ function statusLabel(value: string) {
   return STATUS_OPTIONS.find((item) => item.value === value)?.label ?? value;
 }
 function statusClass(value: string) {
-  return `is-${["prepared", "sending", "sent", "rejected", "expired"].includes(value) ? value : "expired"}`;
+  return `is-${["prepared", "sending", "send_unknown", "sent", "rejected", "expired"].includes(value) ? value : "expired"}`;
 }
 function sourceLabel(value: string) {
   if (value === "web") return "本页撰写";

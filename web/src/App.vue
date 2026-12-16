@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { api, protocolLabel, statusLabel, type Mailbox } from "./api";
+import { api, invalidateMailboxListCache, protocolLabel, statusLabel, type Mailbox } from "./api";
 import { useRoute, useRouter } from "vue-router";
 import AppIcon from "./components/AppIcon.vue";
 import { isAdmin, setCurrentUserRole } from "./session";
@@ -144,9 +144,7 @@ async function loadMailboxes() {
     useRouteMailbox();
     mailboxesLoaded.value = true;
   } catch (e) {
-    authError.value = [401, 403].includes(
-      (e as { status?: number }).status ?? 0,
-    );
+    authError.value = (e as { status?: number }).status === 401;
   }
 }
 function isAuthRoute(path: string) {
@@ -164,6 +162,11 @@ function syncShellState(path: string, previousPath?: string) {
   authError.value = false;
   mailboxes.value = [];
   loadMailboxes();
+}
+function onConnectionsChanged() {
+  if (isAuthRoute(route.path)) return;
+  invalidateMailboxListCache();
+  void loadMailboxes();
 }
 function clearSelectedFolder() {
   selectedMailbox.value = "";
@@ -246,6 +249,7 @@ function onKeydown(event: KeyboardEvent) {
 onMounted(() => {
   health();
   window.addEventListener("nx-inbox-auth-error", showAuthError);
+  window.addEventListener("nx-inbox-connections-changed", onConnectionsChanged);
   window.addEventListener("keydown", onKeydown);
 });
 watch(() => route.path, syncShellState, { immediate: true });
@@ -255,6 +259,7 @@ watch(() => route.fullPath, () => {
 watch(() => route.query.mailboxId, useRouteMailbox);
 onUnmounted(() => {
   window.removeEventListener("nx-inbox-auth-error", showAuthError);
+  window.removeEventListener("nx-inbox-connections-changed", onConnectionsChanged);
   window.removeEventListener("keydown", onKeydown);
 });
 function showAuthError() {
@@ -305,6 +310,7 @@ function showAuthError() {
           <router-link to="/settings/mailboxes"><span class="nav-icon tone-teal"><AppIcon name="server" :size="15" /></span>邮箱连接</router-link>
           <router-link to="/settings/tokens"><span class="nav-icon tone-purple"><AppIcon name="key" :size="15" /></span>访问令牌</router-link>
           <router-link to="/settings/webhooks"><span class="nav-icon tone-cyan"><AppIcon name="webhook" :size="15" /></span>Webhook</router-link>
+          <router-link to="/settings/devices"><span class="nav-icon tone-sky"><AppIcon name="smartphone" :size="15" /></span>移动设备</router-link>
         </div>
         <div v-if="isAdmin" class="nav-group">
           <h2>管理</h2>

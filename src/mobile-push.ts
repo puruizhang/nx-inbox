@@ -3,7 +3,14 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Database } from "better-sqlite3";
 import { hardenDbFilePermissions } from "./security.js";
-import { assertSafeWebhookUrl, WebhookUrlError, type DnsLookupFn } from "./webhook.js";
+import {
+  assertSafeWebhookUrl,
+  postPinnedWebhook,
+  resolveSafeWebhookUrl,
+  WebhookUrlError,
+  type DnsLookupFn,
+  type ResolvedWebhookUrl,
+} from "./webhook.js";
 
 export const MOBILE_PUSH_TRANSPORTS = ["apns_relay", "fcm_relay", "unifiedpush"] as const;
 export type MobilePushTransport = (typeof MOBILE_PUSH_TRANSPORTS)[number];
@@ -455,7 +462,10 @@ export class MobilePushStore {
   }
 }
 
-async function validateRelayUrl(rawUrl: string, options: MobilePushDeliverOptions): Promise<URL> {
+async function validateRelayUrl(
+  rawUrl: string,
+  options: MobilePushDeliverOptions,
+): Promise<ResolvedWebhookUrl | null> {
   if (options.allowPrivate) {
     const trimmed = rawUrl.trim();
     if (!trimmed || trimmed.length > 2048 || /[\r\n\0]/.test(trimmed)) {
@@ -473,9 +483,9 @@ async function validateRelayUrl(rawUrl: string, options: MobilePushDeliverOption
     if (parsed.username || parsed.password) {
       throw new WebhookUrlError("invalid_url", "推送中继地址不允许内嵌账号密码");
     }
-    return parsed;
+    return null;
   }
-  return assertSafeWebhookUrl(rawUrl, { lookup: options.lookup });
+  return resolveSafeWebhookUrl(rawUrl, { lookup: options.lookup });
 }
 
 export class MobilePushDispatcher {
@@ -483,17 +493,38 @@ export class MobilePushDispatcher {
   private readonly now: () => Date;
   private readonly deliverOptions: MobilePushDeliverOptions;
   private readonly explicitInstanceId?: string;
+  private readonly maxConcurrent: number;
+  private activeDeliveries = 0;
+  private readonly slotWaiters: Array<() => void> = [];
 
   constructor(options: {
     store: MobilePushStore;
     instanceId?: string;
     now?: () => Date;
     deliverOptions?: MobilePushDeliverOptions;
+    maxConcurrent?: number;
   }) {
     this.store = options.store;
     this.explicitInstanceId = options.instanceId;
     this.now = options.now ?? options.deliverOptions?.now ?? (() => new Date());
     this.deliverOptions = options.deliverOptions ?? {};
+    this.maxConcurrent = Math.max(1, options.maxConcurrent ?? 16);
+  }
+
+  private async withSlot<T>(task: () => Promise<T>): Promise<T> {
+    if (this.activeDeliveries >= this.maxConcurrent) {
+      await new Promise<void>((resolve) => {
+        this.slotWaiters.push(resolve);
+      });
+    }
+    this.activeDeliveries += 1;
+    try {
+      return await task();
+    } finally {
+      this.activeDeliveries -= 1;
+      const next = this.slotWaiters.shift();
+      next?.();
+    }
   }
 
   private instanceId(): string {
@@ -508,16 +539,25 @@ export class MobilePushDispatcher {
     event: MobilePushDeliverEventName,
     payload: { resourceId: string; expiresAt?: string; badge?: number },
   ): Promise<MobilePushDeliveryResult> {
-    const fetchImpl = this.deliverOptions.fetchImpl ?? fetch;
+    return this.withSlot(() => this.deliverNow(sub, event, payload));
+  }
+
+  private async deliverNow(
+    sub: MobilePushSubscription,
+    event: MobilePushDeliverEventName,
+    payload: { resourceId: string; expiresAt?: string; badge?: number },
+  ): Promise<MobilePushDeliveryResult> {
+    const customFetch = this.deliverOptions.fetchImpl;
     const timeoutMs = this.deliverOptions.timeoutMs ?? 8000;
     let targetUrl: string;
+    let resolved: ResolvedWebhookUrl | null = null;
     const headers: Record<string, string> = {
       "content-type": "application/json",
     };
 
     if (sub.transport === "unifiedpush") {
       try {
-        await assertSafeWebhookUrl(sub.endpointOrToken, { lookup: this.deliverOptions.lookup });
+        resolved = await resolveSafeWebhookUrl(sub.endpointOrToken, { lookup: this.deliverOptions.lookup });
       } catch (error) {
         const code = error instanceof WebhookUrlError ? error.code : "invalid_url";
         this.store.recordError(sub.id, code);
@@ -544,7 +584,7 @@ export class MobilePushDispatcher {
         };
       }
       try {
-        await validateRelayUrl(relayUrl, this.deliverOptions);
+        resolved = await validateRelayUrl(relayUrl, this.deliverOptions);
       } catch (error) {
         const code = error instanceof WebhookUrlError ? error.code : "invalid_url";
         this.store.recordError(sub.id, code);
@@ -565,13 +605,16 @@ export class MobilePushDispatcher {
     });
 
     try {
-      const response = await fetchImpl(targetUrl, {
-        method: "POST",
-        redirect: "manual",
-        headers,
-        body,
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      const response =
+        !customFetch && resolved
+          ? await postPinnedWebhook(resolved.url, resolved.addresses, headers, body, timeoutMs)
+          : await (customFetch ?? fetch)(targetUrl, {
+              method: "POST",
+              redirect: "manual",
+              headers,
+              body,
+              signal: AbortSignal.timeout(timeoutMs),
+            });
       if (response.status === 410) {
         this.store.deleteById(sub.id);
         return {
@@ -629,18 +672,25 @@ export class MobilePushDispatcher {
     }
   }
 
+  private eligibleSubscriptionsForUser(
+    userId: string,
+    event: MobilePushEventName,
+    now: Date,
+  ): MobilePushSubscription[] {
+    const subs = this.store.listSubscriptionsForUserEvent(userId, event);
+    if (!subs.length) return [];
+    return subs.filter((sub) => {
+      if (!isInQuietHours(sub.quietHours, now)) return true;
+      return event === "approval.requested" && sub.quietHours?.allowApprovals === true;
+    });
+  }
+
   async dispatchToUser(
     userId: string,
     event: MobilePushEventName,
     payload: { resourceId: string; expiresAt?: string; badge?: number },
   ): Promise<MobilePushDeliveryResult[]> {
-    const subs = this.store.listSubscriptionsForUserEvent(userId, event);
-    if (!subs.length) return [];
-    const now = this.now();
-    const eligible = subs.filter((sub) => {
-      if (!isInQuietHours(sub.quietHours, now)) return true;
-      return event === "approval.requested" && sub.quietHours?.allowApprovals === true;
-    });
+    const eligible = this.eligibleSubscriptionsForUser(userId, event, this.now());
     if (!eligible.length) return [];
     return Promise.all(eligible.map((sub) => this.deliverToSubscription(sub, event, payload)));
   }
@@ -652,10 +702,13 @@ export class MobilePushDispatcher {
   ): Promise<MobilePushDeliveryResult[]> {
     const unique = [...new Set([...userIds].filter(Boolean))];
     if (!unique.length) return [];
-    const results = await Promise.all(
-      unique.map((userId) => this.dispatchToUser(userId, event, payload)),
-    );
-    return results.flat();
+    const now = this.now();
+    const allEligible: MobilePushSubscription[] = [];
+    for (const userId of unique) {
+      allEligible.push(...this.eligibleSubscriptionsForUser(userId, event, now));
+    }
+    if (!allEligible.length) return [];
+    return Promise.all(allEligible.map((sub) => this.deliverToSubscription(sub, event, payload)));
   }
 
   async sendTestPush(sub: MobilePushSubscription): Promise<MobilePushDeliveryResult> {

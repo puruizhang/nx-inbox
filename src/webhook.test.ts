@@ -8,6 +8,7 @@ import { test } from "node:test";
 import {
   assertSafeWebhookUrl,
   deliverSignedWebhook,
+  emitWebhook,
   isBlockedIpAddress,
   MAX_WEBHOOK_TEXT_CHARS,
   signWebhook,
@@ -158,6 +159,71 @@ test("deliverSignedWebhook signs payload, blocks 30x redirects, retries 5xx, and
   assert.equal(badReqResult.attempts, 1);
   assert.equal(badReqResult.errorCode, "http_400");
   assert.equal(badReqCalls, 1);
+});
+
+test("deliverSignedWebhook validates DNS once per attempt on pinned HTTPS and emitWebhook enforces SSRF + manual redirects", async () => {
+  let lookupCalls = 0;
+  const pinnedAttempt = await deliverSignedWebhook(
+    { url: "https://rebind-check.example/hook", secret: "whsec_pin_test" },
+    "webhook.test",
+    JSON.stringify({ event: "webhook.test", at: "2026-12-08T00:00:00.000Z" }),
+    {
+      retryDelaysMs: [0],
+      timeoutMs: 200,
+      lookup: async () => {
+        lookupCalls += 1;
+        if (lookupCalls === 1) return [{ address: "198.51.100.1", family: 4 }];
+        return [{ address: "127.0.0.1", family: 4 }];
+      },
+    },
+  );
+  assert.equal(pinnedAttempt.ok, false);
+  assert.equal(lookupCalls, 1);
+
+  const prevUrl = process.env.WEBHOOK_URL;
+  const prevSecret = process.env.WEBHOOK_SECRET;
+  const prevAllow = process.env.NX_INBOX_ALLOW_PRIVATE_WEBHOOKS;
+  try {
+    delete process.env.NX_INBOX_ALLOW_PRIVATE_WEBHOOKS;
+    process.env.WEBHOOK_SECRET = "legacy-secret";
+    let fetchCalls = 0;
+    let capturedRedirect: RequestRedirect | undefined;
+    const fakeFetch: typeof fetch = async (_url, init) => {
+      fetchCalls += 1;
+      capturedRedirect = init?.redirect;
+      return new Response("ok", { status: 200 });
+    };
+
+    process.env.WEBHOOK_URL = "http://127.0.0.1:9999/internal";
+    await emitWebhook(
+      { event: "send.submitted", at: "2026-12-08T00:00:00.000Z", actor: "u1", draftId: "d1", mailboxId: "m1" },
+      fakeFetch,
+    );
+    assert.equal(fetchCalls, 0);
+
+    process.env.WEBHOOK_URL = "https://169.254.169.254/latest/meta-data/";
+    await emitWebhook(
+      { event: "send.submitted", at: "2026-12-08T00:00:00.000Z", actor: "u1", draftId: "d1", mailboxId: "m1" },
+      fakeFetch,
+    );
+    assert.equal(fetchCalls, 0);
+
+    process.env.WEBHOOK_URL = "https://hooks.example.com/legacy";
+    await emitWebhook(
+      { event: "send.submitted", at: "2026-12-08T00:00:00.000Z", actor: "u1", draftId: "d1", mailboxId: "m1" },
+      fakeFetch,
+      { lookup: publicLookup },
+    );
+    assert.equal(fetchCalls, 1);
+    assert.equal(capturedRedirect, "manual");
+  } finally {
+    if (prevUrl === undefined) delete process.env.WEBHOOK_URL;
+    else process.env.WEBHOOK_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.WEBHOOK_SECRET;
+    else process.env.WEBHOOK_SECRET = prevSecret;
+    if (prevAllow === undefined) delete process.env.NX_INBOX_ALLOW_PRIVATE_WEBHOOKS;
+    else process.env.NX_INBOX_ALLOW_PRIVATE_WEBHOOKS = prevAllow;
+  }
 });
 
 test("MailWatcher seeds historical mail without flooding, pushes via IMAP IDLE, deduplicates restarts, and honors payload modes", async () => {
@@ -357,6 +423,130 @@ test("MailWatcher seeds historical mail without flooding, pushes via IMAP IDLE, 
     assert.equal(dbBytes.includes(hookMeta.secret), false);
     assert.equal(dbBytes.includes(hookSubj.secret), false);
     assert.equal(dbBytes.includes(hookText.secret), false);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MailWatcher hot-reloads IMAP IDLE handles on credential changes and avoids duplicate reconnect timers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nx-watcher-reload-"));
+  const dbPath = join(dir, "accounts.sqlite");
+  const key = Buffer.alloc(32, 8);
+  const store = await WebhookStore.open(dbPath, key);
+
+  try {
+    const createdHook = store.createWebhook({
+      userId: "u1",
+      name: "Reload Hook",
+      url: "https://reload.example.com/hook",
+      events: ["mail.received"],
+      mailboxIds: [],
+      includeSubject: false,
+      includeText: false,
+    });
+    const hooks = [{ ...createdHook.webhook, secret: createdHook.secret }];
+
+    let currentPass = "pass-1";
+    const startedPasses: string[] = [];
+    const stoppedPasses: string[] = [];
+    const fakeProvider: Provider = {
+      kind: "imap",
+      async listMailboxes(): Promise<Mailbox[]> { return []; },
+      async search(): Promise<MessageSummary[]> { return []; },
+      async read(): Promise<Message | null> { return null; },
+      async organize(): Promise<void> {},
+    };
+
+    const watcher = new MailWatcher({
+      store,
+      loadTargets: () => [
+        {
+          connectionId: "conn-1",
+          userId: "u1",
+          kind: "imap",
+          address: "me@example.test",
+          provider: fakeProvider,
+          imapConfig: { host: "imap.example.test", port: 993, user: "me", pass: currentPass, idPrefix: "conn-1" },
+          webhooks: hooks,
+        },
+      ],
+      imapFallbackIntervalMs: 600_000,
+      idleFactory: (conn): IdleHandle => {
+        const pass = conn.imapConfig!.pass;
+        startedPasses.push(pass);
+        return {
+          stop: () => {
+            stoppedPasses.push(pass);
+          },
+        };
+      },
+    });
+
+    watcher.start();
+    assert.deepEqual(startedPasses, ["pass-1"]);
+    assert.deepEqual(stoppedPasses, []);
+
+    // Unchanged config does not restart IDLE handle
+    watcher.syncWatchers();
+    assert.deepEqual(startedPasses, ["pass-1"]);
+    assert.deepEqual(stoppedPasses, []);
+
+    // Changed credentials stop old handle and open new handle
+    currentPass = "pass-2";
+    watcher.syncWatchers();
+    assert.deepEqual(startedPasses, ["pass-1", "pass-2"]);
+    assert.deepEqual(stoppedPasses, ["pass-1"]);
+    watcher.stop();
+    assert.deepEqual(stoppedPasses, ["pass-1", "pass-2"]);
+
+    // Verify defaultImapIdleFactory schedules at most one reconnect timer when connect throws and emits close
+    const { ImapFlow } = await import("imapflow");
+    const proto = ImapFlow.prototype as unknown as {
+      connect: () => Promise<void>;
+      close: () => void;
+    };
+    const origConnect = proto.connect;
+    const origClose = proto.close;
+    const origSetTimeout = globalThis.setTimeout;
+    let reconnectTimersScheduled = 0;
+
+    proto.connect = async function () {
+      throw new Error("boom");
+    };
+    proto.close = function (this: { emit: (ev: string) => void }) {
+      this.emit("close");
+    };
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      if (delay && delay >= 5000) reconnectTimersScheduled += 1;
+      return origSetTimeout(fn, delay, ...args);
+    }) as typeof setTimeout;
+
+    const defaultWatcher = new MailWatcher({
+      store,
+      loadTargets: () => [
+        {
+          connectionId: "conn-default",
+          userId: "u1",
+          kind: "imap",
+          address: "me@example.test",
+          provider: fakeProvider,
+          imapConfig: { host: "imap.example.test", port: 993, user: "me", pass: "pw", idPrefix: "conn-default" },
+          webhooks: hooks,
+        },
+      ],
+      imapFallbackIntervalMs: 600_000,
+    });
+    try {
+      defaultWatcher.start();
+      await new Promise((r) => origSetTimeout(r, 20));
+      assert.equal(reconnectTimersScheduled, 1);
+    } finally {
+      defaultWatcher.stop();
+      proto.connect = origConnect;
+      proto.close = origClose;
+      globalThis.setTimeout = origSetTimeout;
+    }
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

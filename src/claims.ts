@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Database } from "better-sqlite3";
+import { hardenDbFilePermissions } from "./security.js";
 
 export type ClaimCandidate = { messageId: string; mailboxId: string };
 
@@ -44,8 +45,22 @@ type ClaimRow = {
 
 export type CompleteResult = "ok" | "not_found" | "lease_expired" | "consumer_mismatch";
 
+const activeClaimStores = new Set<ClaimStore>();
+
+export function closeClaimStore(): void {
+  for (const store of [...activeClaimStores]) {
+    store.close();
+  }
+  activeClaimStores.clear();
+}
+
 export class ClaimStore {
+  private closed = false;
+
   private constructor(private readonly db: Database) {
+    db.pragma("journal_mode = WAL");
+    db.pragma("synchronous = NORMAL");
+    db.pragma("busy_timeout = 5000");
     db.exec(CLAIM_TABLE);
     db.exec(CLAIM_INDEX);
   }
@@ -53,11 +68,23 @@ export class ClaimStore {
   static async open(path: string): Promise<ClaimStore | null> {
     try {
       const imported = await import("better-sqlite3");
-      mkdirSync(dirname(path), { recursive: true });
-      return new ClaimStore(new imported.default(path));
+      if (path !== ":memory:") {
+        mkdirSync(dirname(path), { recursive: true });
+      }
+      const store = new ClaimStore(new imported.default(path));
+      hardenDbFilePermissions(path);
+      activeClaimStores.add(store);
+      return store;
     } catch {
       return null;
     }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    activeClaimStores.delete(this);
+    this.db.close();
   }
 
   claim(input: {

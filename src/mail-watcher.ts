@@ -1,5 +1,6 @@
 import { ImapFlow } from "imapflow";
 import type { ImapConfig, Message, MessageSummary, Provider } from "./providers.js";
+import { assertSafeMailHostLiteral, createSafeDnsLookup } from "./security.js";
 import {
   buildMailReceivedPayload,
   deliverSignedWebhook,
@@ -49,7 +50,7 @@ function defaultImapIdleFactory(conn: WatchableConnection, onExists: () => void)
   let backoffIndex = 0;
 
   const scheduleReconnect = () => {
-    if (stopped) return;
+    if (stopped || reconnectTimer) return;
     const delay = IDLE_BACKOFF_MS[Math.min(backoffIndex, IDLE_BACKOFF_MS.length - 1)];
     backoffIndex = Math.min(backoffIndex + 1, IDLE_BACKOFF_MS.length - 1);
     reconnectTimer = setTimeout(() => {
@@ -61,10 +62,16 @@ function defaultImapIdleFactory(conn: WatchableConnection, onExists: () => void)
 
   const connectLoop = async () => {
     if (stopped) return;
+    try {
+      assertSafeMailHostLiteral(config.host);
+    } catch {
+      return;
+    }
     const nextClient = new ImapFlow({
       host: config.host,
       port: config.port,
       secure: true,
+      tls: { lookup: createSafeDnsLookup({ respectMailHostEnv: true }) },
       auth: { user: config.user, pass: config.pass },
       clientInfo: { name: "Nx Inbox", version: "0.9.0" },
       logger: false,
@@ -74,7 +81,10 @@ function defaultImapIdleFactory(conn: WatchableConnection, onExists: () => void)
     });
     client = nextClient;
     let lock: { release: () => void } | null = null;
+    let dropped = false;
     const handleDrop = () => {
+      if (dropped) return;
+      dropped = true;
       if (client === nextClient) client = null;
       try {
         lock?.release();
@@ -96,6 +106,15 @@ function defaultImapIdleFactory(conn: WatchableConnection, onExists: () => void)
         return;
       }
       lock = await nextClient.getMailboxLock("INBOX");
+      if (stopped) {
+        try {
+          lock.release();
+        } catch {
+        }
+        lock = null;
+        nextClient.close();
+        return;
+      }
       backoffIndex = 0;
       if (!stopped) onExists();
     } catch {
@@ -127,6 +146,10 @@ function defaultImapIdleFactory(conn: WatchableConnection, onExists: () => void)
   };
 }
 
+function imapConfigFingerprint(config: ImapConfig): string {
+  return `${config.host}:${config.port}:${config.user}:${config.pass}`;
+}
+
 export class MailWatcher {
   private readonly deliverFn: typeof deliverSignedWebhook;
   private readonly now: () => Date;
@@ -137,7 +160,7 @@ export class MailWatcher {
 
   private started = false;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
-  private readonly idleHandles = new Map<string, IdleHandle>();
+  private readonly idleHandles = new Map<string, { handle: IdleHandle; fingerprint: string }>();
   private readonly pollTimers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly targetsById = new Map<string, WatchableConnection>();
   private readonly inboxIdCache = new Map<string, string>();
@@ -169,7 +192,7 @@ export class MailWatcher {
       clearInterval(this.syncTimer);
       this.syncTimer = null;
     }
-    for (const handle of this.idleHandles.values()) handle.stop();
+    for (const entry of this.idleHandles.values()) entry.handle.stop();
     this.idleHandles.clear();
     for (const timer of this.pollTimers.values()) clearInterval(timer);
     this.pollTimers.clear();
@@ -193,11 +216,25 @@ export class MailWatcher {
       const isNew = !this.targetsById.has(conn.connectionId);
       this.targetsById.set(conn.connectionId, conn);
 
-      if (conn.kind === "imap" && this.enableImapIdle && conn.imapConfig && !this.idleHandles.has(conn.connectionId)) {
-        const handle = this.idleFactory(conn, () => {
-          void this.reconcileConnection(conn.connectionId);
-        });
-        this.idleHandles.set(conn.connectionId, handle);
+      if (conn.kind === "imap" && this.enableImapIdle && conn.imapConfig) {
+        const fingerprint = imapConfigFingerprint(conn.imapConfig);
+        const existing = this.idleHandles.get(conn.connectionId);
+        if (existing && existing.fingerprint !== fingerprint) {
+          existing.handle.stop();
+          this.idleHandles.delete(conn.connectionId);
+        }
+        if (!this.idleHandles.has(conn.connectionId)) {
+          const handle = this.idleFactory(conn, () => {
+            void this.reconcileConnection(conn.connectionId);
+          });
+          this.idleHandles.set(conn.connectionId, { handle, fingerprint });
+        }
+      } else {
+        const existing = this.idleHandles.get(conn.connectionId);
+        if (existing) {
+          existing.handle.stop();
+          this.idleHandles.delete(conn.connectionId);
+        }
       }
 
       if (!this.pollTimers.has(conn.connectionId)) {
@@ -216,7 +253,7 @@ export class MailWatcher {
 
     for (const id of [...this.targetsById.keys()]) {
       if (!nextIds.has(id)) {
-        this.idleHandles.get(id)?.stop();
+        this.idleHandles.get(id)?.handle.stop();
         this.idleHandles.delete(id);
         const timer = this.pollTimers.get(id);
         if (timer) clearInterval(timer);

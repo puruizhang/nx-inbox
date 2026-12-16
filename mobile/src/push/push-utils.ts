@@ -238,3 +238,151 @@ export function formatQuietHour(hour: number): string {
   const safe = ((Math.trunc(hour) % 24) + 24) % 24;
   return `${String(safe).padStart(2, "0")}:00`;
 }
+
+export const PUSH_PREF_KEYS = [
+  "pushChannel",
+  "unifiedPushEndpoint",
+  "pushEvents",
+  "quietHours",
+  "zeroBodyOnly",
+] as const;
+
+export type PushPrefKey = (typeof PUSH_PREF_KEYS)[number];
+
+export interface InstancePushPreferences {
+  zeroBodyOnly: boolean;
+  pushChannel: PushMode;
+  unifiedPushEndpoint: string;
+  pushEvents: MobilePushEventName[];
+  quietHours: PushQuietHoursConfig;
+}
+
+export function scopedPushPrefKey(key: PushPrefKey, instanceId: string): string {
+  return `${key}:${instanceId}`;
+}
+
+export function parsePushChannelPref(raw: string | undefined): PushMode {
+  if (raw === "unifiedpush") return "unifiedpush";
+  if (raw === "sse_only" || raw === "foreground_sse") return "sse_only";
+  return "relay";
+}
+
+export function defaultInstancePushPreferences(): InstancePushPreferences {
+  return {
+    zeroBodyOnly: true,
+    pushChannel: "relay",
+    unifiedPushEndpoint: "",
+    pushEvents: [...DEFAULT_PUSH_EVENTS],
+    quietHours: { ...DEFAULT_QUIET_HOURS },
+  };
+}
+
+export function resolveInstancePushPreferences(
+  prefs: Record<string, string>,
+  instanceId: string | null,
+): {
+  values: InstancePushPreferences;
+  migratedEntries: Array<{ key: string; value: string }>;
+  legacyKeysToClear: PushPrefKey[];
+} {
+  if (!instanceId) {
+    return {
+      values: defaultInstancePushPreferences(),
+      migratedEntries: [],
+      legacyKeysToClear: [],
+    };
+  }
+
+  const migratedEntries: Array<{ key: string; value: string }> = [];
+  const legacyKeysToClear: PushPrefKey[] = [];
+  const resolved: Partial<Record<PushPrefKey, string>> = {};
+
+  for (const key of PUSH_PREF_KEYS) {
+    const namespacedKey = scopedPushPrefKey(key, instanceId);
+    const namespacedVal = prefs[namespacedKey];
+    const legacyVal = prefs[key];
+    if (namespacedVal !== undefined) {
+      resolved[key] = namespacedVal;
+    } else if (legacyVal !== undefined) {
+      resolved[key] = legacyVal;
+      migratedEntries.push({ key: namespacedKey, value: legacyVal });
+    }
+    if (legacyVal !== undefined) {
+      legacyKeysToClear.push(key);
+    }
+  }
+
+  return {
+    values: {
+      zeroBodyOnly: resolved.zeroBodyOnly !== "0",
+      pushChannel: parsePushChannelPref(resolved.pushChannel),
+      unifiedPushEndpoint: resolved.unifiedPushEndpoint ?? "",
+      pushEvents: parsePushEventsJson(resolved.pushEvents),
+      quietHours: parseQuietHoursJson(resolved.quietHours),
+    },
+    migratedEntries,
+    legacyKeysToClear,
+  };
+}
+
+export function resolveSseInvalidationKeys(
+  frame: { event: string; data: string },
+  instanceId: string,
+): string[][] {
+  let parsed: Record<string, unknown> = {};
+  if (frame.data) {
+    try {
+      const raw: unknown = JSON.parse(frame.data);
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>;
+      }
+    } catch {
+    }
+  }
+
+  const eventName =
+    frame.event === "message" && typeof parsed.event === "string"
+      ? parsed.event
+      : frame.event;
+  const resourceId =
+    typeof parsed.resourceId === "string"
+      ? parsed.resourceId
+      : typeof parsed.draftId === "string"
+        ? parsed.draftId
+        : "";
+
+  if (
+    eventName === "draft.prepared" ||
+    eventName === "approval.requested" ||
+    eventName === "draft.expiring" ||
+    eventName === "draft.sent" ||
+    eventName === "draft.rejected"
+  ) {
+    const keys: string[][] = [
+      ["gate-queue", instanceId],
+      ["gate", instanceId],
+    ];
+    if (resourceId) {
+      keys.push(["draft-detail", instanceId, resourceId]);
+    }
+    return keys;
+  }
+
+  if (eventName === "resync") {
+    return [
+      ["gate-queue", instanceId],
+      ["gate", instanceId],
+      ["inbox-headers", instanceId],
+      ["inbox", instanceId],
+    ];
+  }
+
+  if (eventName === "mail.received") {
+    return [
+      ["inbox-headers", instanceId],
+      ["inbox", instanceId],
+    ];
+  }
+
+  return [];
+}
